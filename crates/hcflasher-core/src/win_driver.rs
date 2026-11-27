@@ -309,9 +309,21 @@ impl DriverTransport {
             .map_err(|e| TransportError::Usb(format!("CreateEventW: {e}")))?;
         let mut ov = OVERLAPPED::default();
         ov.hEvent = event;
-        let mut transferred = 0u32;
-        #[allow(unused_assignments)]
+        let mut transferred;
         let call = unsafe {
+            match (write, read.as_deref_mut()) {
+                (Some(data), _) => {
+                    let mut sent = 0u32;
+                    let r = WriteFile(self.handle, Some(data), Some(&mut sent), Some(&mut ov));
+                    transferred = sent;
+                    r
+                }
+                (_, Some(b)) => {
+                    let mut got = 0u32;
+                    let r = ReadFile(self.handle, Some(b), Some(&mut got), Some(&mut ov));
+                    transferred = got;
+                    r
+                }
                 (None, None) => {
                     return Err(TransportError::Protocol("xfer without a direction".into()));
                 }
