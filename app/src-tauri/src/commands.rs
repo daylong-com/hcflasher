@@ -491,7 +491,8 @@ pub fn flash_device(
             let mut transport = match held.take() {
                 Some(t) => {
                     was_held = true;
-                    t,
+                    t
+                }
                 None => match open_device(&device_id) {
                     Ok(t) => t,
                     Err(e) => {
