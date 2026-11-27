@@ -119,6 +119,53 @@ impl FirmwareImage {
         let b: [u8; 4] = self.data[16..20].try_into().expect("len checked");
         u32::from_le_bytes(b) == crate::protocol::FOTA_CONTAINER_MAGIC
     }
+
+    /// Parse the tool-side partition table (real `HCFOTA.bin` layout):
+    /// partition count at 0x14 (byte offset 0x44?), records from 0x18
+    /// (byte 0x60), 32 bytes each `{flags|index, offset, size, addr, type,
+    /// ...}`. Returns `(offset, size, type)` per record.
+    #[must_use]
+    pub fn partition_table(&self) -> Vec<(u32, u32, u32)> {
+        let mut out = Vec::new();
+        if self.data.len() < 0x60 + 32 {
+            return out;
+        }
+        let count = u32::from_le_bytes(
+            self.data[0x44..0x48].try_into().expect("len checked"),
+        ) as usize;
+        for i in 0..count.min(64) {
+            let base = 0x60 + i * 32;
+            if base + 32 > self.data.len() {
+                break;
+            }
+            let rec = &self.data[base..base + 32];
+            let offset = u32::from_le_bytes(rec[4..8].try_into().expect("32 bytes"));
+            let size = u32::from_le_bytes(rec[8..12].try_into().expect("32 bytes"));
+            let ty = u32::from_le_bytes(rec[16..20].try_into().expect("32 bytes"));
+            out.push((offset, size, ty));
+        }
+        out
+    }
+
+    /// Extract the firmware-embedded updater partition (type marker 3,
+    /// observed as partition [1] of the real HCFOTA.bin). The original
+    /// prefers this over the built-in images ("No updater found in
+    /// firmware!" is the error when it is absent).
+    #[must_use]
+    pub fn embedded_updater(&self) -> Option<Vec<u8>> {
+        for (offset, size, ty) in self.partition_table() {
+            if ty == 3
+                && offset != 0
+                && size != 0
+                && (offset as usize) + (size as usize) <= self.data.len()
+            {
+                return Some(
+                    self.data[offset as usize..(offset + size) as usize].to_vec(),
+                );
+            }
+        }
+        None
+    }
 }
 
 /// Locate `[DDRINFO_MAGIC, 0, 0, 0]` as a word-aligned sequence.
@@ -191,5 +238,43 @@ mod tests {
     fn header_too_small() {
         let fw = FirmwareImage::new(vec![0u8; 8]);
         assert_eq!(fw.header(), Err(FirmwareError::TooSmall(8, 0x40)));
+    }
+
+    #[test]
+    fn tool_container_partition_table_and_embedded_updater() {
+        // Mirrors the real HCFOTA.bin layout: count at 0x44, 32-byte
+        // records from 0x60, type 3 marks the embedded updater.
+        let mut v = vec![0u8; 0x100];
+        v[0x44..0x48].copy_from_slice(&2u32.to_le_bytes()); // 2 partitions
+        let mut rec0 = [0u8; 32];
+        rec0[4..8].copy_from_slice(&0u32.to_le_bytes()); // offset
+        rec0[8..12].copy_from_slice(&0x60u32.to_le_bytes()); // size
+        rec0[16..20].copy_from_slice(&2u32.to_le_bytes()); // type meta
+        let mut rec1 = [0u8; 32];
+        rec1[4..8].copy_from_slice(&0x60u32.to_le_bytes()); // offset
+        rec1[8..12].copy_from_slice(&0x805a8u32.to_le_bytes()); // size
+        rec1[16..20].copy_from_slice(&3u32.to_le_bytes()); // type updater
+        v[0x60..0x80].copy_from_slice(&rec0);
+        v[0x80..0xa0].copy_from_slice(&rec1);
+        v.resize(0x60 + 0x805a8, 0); // updater bytes end at file end
+
+        let fw = FirmwareImage::new(v);
+        let table = fw.partition_table();
+        assert_eq!(table.len(), 2);
+        assert_eq!(table[1], (0x60, 0x805a8, 3));
+        let updater = fw.embedded_updater().expect("updater extracted");
+        assert_eq!(updater.len(), 0x805a8);
+    }
+
+    #[test]
+    fn embedded_updater_absent_without_type3() {
+        let mut v = vec![0u8; 0x100];
+        v[0x44..0x48].copy_from_slice(&1u32.to_le_bytes());
+        let mut rec0 = [0u8; 32];
+        rec0[4..8].copy_from_slice(&0u32.to_le_bytes());
+        rec0[8..12].copy_from_slice(&0x60u32.to_le_bytes());
+        rec0[16..20].copy_from_slice(&2u32.to_le_bytes());
+        v[0x60..0x80].copy_from_slice(&rec0);
+        assert!(FirmwareImage::new(v).embedded_updater().is_none());
     }
 }

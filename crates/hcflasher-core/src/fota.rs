@@ -191,7 +191,12 @@ pub fn flash_fota(
         transport.write_mem(DDR_FOTA_HEADER, firmware.header()?)?;
     }
     transport.write_mem(DDR_BOOT_FLAG, &0u32.to_le_bytes())?;
-    let updater = builtin_updater(chip);
+    // 固件内嵌 updater 优先(原版语义),否则按芯片类型用内置镜像
+    let updater_owned = firmware.embedded_updater();
+    let updater: &[u8] = match &updater_owned {
+        Some(v) => v,
+        None => builtin_updater(chip),
+    };
     transport.write_mem(DDR_UPDATER_ADDR, updater)?;
     on_event(FlashEvent::UpdaterWritten { bytes: updater.len() });
     on_event(FlashEvent::FotaMode { full });
@@ -339,7 +344,7 @@ mod tests {
     fn firmware() -> Vec<u8> {
         let mut v = vec![0u8; 0x440];
         let off = 0x40;
-        v[off..off + 4].copy_from_slice(&0xCC10_B0DEu32.to_le_bytes());
+        v[off..off + 4].copy_from_slice(&crate::protocol::DDRINFO_MAGIC.to_le_bytes());
         // one entry: Write32 bank1 (0xb8801000) ← 0x02 → DDR size 64 MiB
         v[off + 16..off + 20].copy_from_slice(&0x32u32.to_le_bytes());
         v[off + 20..off + 24].copy_from_slice(&0x0001_0000u32.to_le_bytes());

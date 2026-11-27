@@ -80,7 +80,7 @@ pub const FOTA_HEADER_LEN: usize = 0x40;
 /// Container magic at firmware word 4: sectioned image follows.
 pub const FOTA_CONTAINER_MAGIC: u32 = 0x5A5A_A5A5;
 /// `ddrinfo` register-script magic (first word of the script block).
-pub const DDRINFO_MAGIC: u32 = 0xCC10_B0DE;
+pub const DDRINFO_MAGIC: u32 = 0xCC10_ADDE;
 /// `ddrinfo` terminator word: script complete.
 pub const DDRINFO_END: u32 = 0xADDE_CC10;
 /// `ddrinfo` no-op entry word.
