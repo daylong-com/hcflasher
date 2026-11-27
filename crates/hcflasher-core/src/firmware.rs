@@ -46,16 +46,21 @@ impl FirmwareImage {
         &self.data
     }
 
-    /// Recompute word 0 as the CRC-32 of the entire file.
+    /// Recompute word 0 as the CRC-32 of the entire file with word 0
+    /// **zeroed first**.
     ///
-    /// HCProgrammer performs this on every start (`FUN_00417600` /
-    /// `FUN_00417800`) and logs the old→new transition; the device updater
-    /// validates the file against this value ("crc in fota ...").
+    /// HCProgrammer zeroes the CRC field, computes over the whole buffer,
+    /// then stores the result (`FUN_00417600`: save old, `*puVar4 = 0`,
+    /// crc32, store). The device-side `hcfota_check` mirrors this by
+    /// zeroing `header->crc` before computing — a stale value inside the
+    /// input would make the check fail on the device.
     pub fn fix_crc(&mut self) -> u32 {
-        let crc = crc32(0, &self.data);
-        if self.data.len() >= 4 {
-            self.data[0..4].copy_from_slice(&crc.to_le_bytes());
+        if self.data.len() < 4 {
+            return 0;
         }
+        self.data[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let crc = crc32(0, &self.data);
+        self.data[0..4].copy_from_slice(&crc.to_le_bytes());
         crc
     }
 
@@ -159,9 +164,11 @@ mod tests {
     #[test]
     fn fix_crc_matches_full_file_crc() {
         let mut fw = FirmwareImage::new(sample());
-        // The CRC is computed over the image as it was loaded (word 0 still
-        // holding the stale value), then stored into word 0.
-        let expected = crc32(0, fw.as_bytes());
+        // Mirrors the original: zero word 0, CRC over the whole buffer,
+        // store. The device zeroes header->crc the same way before checking.
+        let mut normalized = fw.as_bytes().to_vec();
+        normalized[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let expected = crc32(0, &normalized);
         let crc = fw.fix_crc();
         assert_eq!(crc, expected);
         assert_eq!(fw.stored_crc(), Some(crc));

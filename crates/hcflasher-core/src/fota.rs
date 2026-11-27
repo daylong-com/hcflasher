@@ -451,8 +451,10 @@ mod tests {
 
         let served = Arc::clone(&dev.served);
         let mut image = crate::firmware::FirmwareImage::new(fw);
-        // fix_crc computes over the as-loaded image (word 0 still stale).
-        let expected_crc = crate::crc32::crc32(0, image.as_bytes());
+        // fix_crc zeroes word 0 first (matches the device-side check).
+        let mut normalized = image.as_bytes().to_vec();
+        normalized[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let expected_crc = crate::crc32::crc32(0, &normalized);
         let events = Arc::new(Mutex::new(Vec::new()));
         let events2 = Arc::clone(&events);
         let mut on_event = move |e: FlashEvent| {
