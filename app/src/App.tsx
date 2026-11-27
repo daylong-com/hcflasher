@@ -35,6 +35,18 @@ interface FirmwareInfo {
   mtime_unix: number | null;
 }
 
+/** 从厂商驱动 symlink 提取简短设备名(实例号 + VID/PID)。 */
+const shortDeviceName = (id: string, kind: string): string => {
+  if (kind !== "driver") {
+    return id;
+  }
+  const m = id.match(/vid_([0-9a-f]{4})&pid_([0-9a-f]{4})#([\w&]+)#/i);
+  const inst = m ? m[3] : "?";
+  const vid = m ? m[1].toUpperCase() : "";
+  const pid = m ? m[2].toUpperCase() : "";
+  return `HC 烧录器 VID_${vid}&PID_${pid} · 实例 ${inst}`;
+};
+
 /** Payload shape of the backend `flash://event` / `device://held` events. */
 interface FlashEventPayload {
   device: string;
@@ -424,7 +436,9 @@ export function App() {
               </div>
             ) : (
               <div className="dev-list">
-                {devices.map((d) => {
+                {devices
+                  .filter((d) => d.kind === "driver" || !devices.some((x) => x.kind === "driver"))
+                  .map((d) => {
                   const key = d.id;
                   const isBusy = busy.has(key);
                   const pct = progress.get(key) ?? 0;
@@ -434,7 +448,7 @@ export function App() {
                     <div className="dev" key={key}>
                       <div className="head">
                         <span className="name" title={key}>
-                          {key.length > 34 ? `${key.slice(0, 34)}…` : key}
+                          {shortDeviceName(key, d.kind)}
                         </span>
                         <span className={`badge ${badgeCls}`}>{badgeText}</span>
                       </div>
@@ -475,7 +489,7 @@ export function App() {
                 <option value="all">全部设备</option>
                 {devices.map((d) => (
                   <option key={d.id} value={d.id}>
-                    {d.id.length > 28 ? `${d.id.slice(0, 28)}…` : d.id}
+                    {shortDeviceName(d.id, d.kind)}
                   </option>
                 ))}
               </select>

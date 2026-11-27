@@ -3,34 +3,36 @@
 //! The HiChip16xxUSB.inf installs a kernel driver (`HiChip16xxUSB.sys`,
 //! `SERVICE_KERNEL_DRIVER`) for `USB\VID_1CBE&PID_0005` — not WinUSB — so
 //! libusb cannot claim the device (`LIBUSB_ERROR_NOT_SUPPORTED`). The
-//! original talks to such devices through the driver's file interface:
-//! `CreateFile` on the device-interface symlink, then plain
-//! `WriteFile`/`ReadFile` carrying the same 16-byte command headers as the
-//! WinUSB path (`TransUSB` vtable slots +0x30/+0x34, `+0x34` flag == 0
-//! branch).
+//! original talks to such devices through the raw USB device interface:
+//! `SetupDi` enumeration of `GUID_DEVINTERFACE_USB_DEVICE`, `CreateFile` on
+//! the interface symlink, then `WriteFile`/`ReadFile` carrying the same
+//! 16-byte command headers as the WinUSB path (`TransUSB` vtable slots
+//! +0x30/+0x34, `+0x34` flag == 0 branch), with overlapped I/O and
+//! `FILE_FLAG_OVERLAPPED | FILE_ATTRIBUTE_NORMAL` open flags (0x40000080).
 //!
-//! Device discovery walks
-//! `HKLM\SYSTEM\CurrentControlSet\Control\DeviceClasses\<GUID>` and collects
-//! every instance whose key name contains one of the dongle identities; the
-//! key's default value is the symbolic link `CreateFile` opens. Doing this
-//! at runtime avoids hard-coding the driver's interface GUID.
+//! Device discovery mirrors the original (`FUN_0041fbf0`): SetupDi
+//! enumeration of the raw USB device interface filtered by dongle
+//! identity, with a registry `DeviceClasses` fallback.
 
-use windows::core::{GUID, PCWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
     DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
     SP_DEVICE_INTERFACE_DETAIL_DATA_W, SETUP_DI_GET_CLASS_DEVS_FLAGS,
 };
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, OPEN_EXISTING,
+use windows::Win32::Foundation::{
+    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
+    FILE_SHARE_MODE, OPEN_EXISTING,
+};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
     KEY_READ, REG_VALUE_TYPE,
 };
-
-use windows::core::PWSTR;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 use crate::protocol::{
     CMD_EXEC_MAGIC, CMD_READ_MAGIC, CMD_WRITE_MAGIC, USB_READ_CHUNK, USB_WRITE_CHUNK,
@@ -51,12 +53,6 @@ fn from_wide(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// One dongle instance found in the registry.
-struct RegistryInstance {
-    /// The symlink `CreateFile` opens (default value of the instance key).
-    symlink: String,
-}
-
 /// `GUID_DEVINTERFACE_USB_DEVICE` — the raw device interface the USB stack
 /// registers for every present USB device. The original enumerates exactly
 /// this (`SetupDiGetClassDevsW(&DAT_0042eccc, 0x12)` in `FUN_0041fbf0`).
@@ -64,9 +60,9 @@ const GUID_DEVINTERFACE_USB_DEVICE: GUID =
     GUID::from_u128(0xA5DC_BF10_6530_11D2_901F_00C0_4FB9_51ED);
 
 /// Enumerate present dongles through SetupDi on the raw USB device
-/// interface — byte-for-byte the original's discovery path
-/// (`FUN_0041fbf0`), independent of which function driver is bound and of
-/// whether the vendor driver registers any interface of its own.
+/// interface — the original's discovery path, independent of which
+/// function driver is bound and of whether the vendor driver registers
+/// any interface of its own.
 fn setupdi_scan() -> Vec<String> {
     let mut out = Vec::new();
     let set = match unsafe {
@@ -94,9 +90,8 @@ fn setupdi_scan() -> Vec<String> {
         index += 1;
         // First call with a null buffer yields the required size.
         let mut needed = 0u32;
-        let _ = unsafe {
-            SetupDiGetDeviceInterfaceDetailW(set, &did, None, 0, Some(&mut needed), None)
-        };
+        let _ =
+            unsafe { SetupDiGetDeviceInterfaceDetailW(set, &did, None, 0, Some(&mut needed), None) };
         if needed == 0 {
             continue;
         }
@@ -107,23 +102,18 @@ fn setupdi_scan() -> Vec<String> {
         unsafe {
             (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
         }
-        if unsafe {
-            SetupDiGetDeviceInterfaceDetailW(
-                set,
-                &did,
-                Some(detail),
-                needed,
-                None,
-                None,
-            )
-        }
-        .is_err()
+        if unsafe { SetupDiGetDeviceInterfaceDetailW(set, &did, Some(detail), needed, None, None) }
+            .is_err()
         {
             continue;
         }
         // DevicePath starts right after the 4-byte cbSize field.
-        let path_words =
-            unsafe { std::slice::from_raw_parts(buf.as_ptr().add(4) as *const u16, (needed as usize - 4) / 2) };
+        let path_words = unsafe {
+            std::slice::from_raw_parts(
+                buf.as_ptr().add(4) as *const u16,
+                (needed as usize - 4) / 2,
+            )
+        };
         let path = from_wide(path_words);
         let lower = path.to_lowercase();
         if !USB_IDS
@@ -137,23 +127,42 @@ fn setupdi_scan() -> Vec<String> {
     out
 }
 
-/// Enumerate device-interface instances bound to the vendor driver.
+/// One dongle instance found in the registry.
+struct RegistryInstance {
+    /// The symlink `CreateFile` opens (default value of the instance key).
+    symlink: String,
+}
+
+/// Registry fallback scan: walk `DeviceClasses\<GUID>` and collect every
+/// instance whose key name contains one of the dongle identities.
 fn scan_registry() -> Vec<RegistryInstance> {
     let mut out = Vec::new();
     let root_w = wide(DEVICE_CLASSES_KEY);
     let mut root = HKEY::default();
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(root_w.as_ptr()), Some(0), KEY_READ, &mut root) }
-        .is_err()
+    if unsafe {
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(root_w.as_ptr()), Some(0), KEY_READ, &mut root)
+    }
+    .is_err()
     {
         return out;
     }
-    // Walk each GUID class key...
     let mut index = 0u32;
     loop {
         let mut name_buf = [0u16; 256];
         let mut name_len = name_buf.len() as u32;
-        if unsafe { RegEnumKeyExW(root, index, Some(PWSTR(name_buf.as_mut_ptr())), &mut name_len, None, None, None, None) }
-            .is_err()
+        if unsafe {
+            RegEnumKeyExW(
+                root,
+                index,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .is_err()
         {
             break;
         }
@@ -162,13 +171,18 @@ fn scan_registry() -> Vec<RegistryInstance> {
         let class_w = wide(&format!("{DEVICE_CLASSES_KEY}\\{class_name}"));
         let mut class_key = HKEY::default();
         if unsafe {
-            RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(class_w.as_ptr()), Some(0), KEY_READ, &mut class_key)
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(class_w.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut class_key,
+            )
         }
         .is_err()
         {
             continue;
         }
-        // ...and each hardware instance under it.
         let mut inst = 0u32;
         loop {
             let mut inst_buf = [0u16; 1024];
@@ -198,11 +212,16 @@ fn scan_registry() -> Vec<RegistryInstance> {
             {
                 continue;
             }
-            // The instance key's default value is the symlink to open.
             let leaf_w = wide(&format!("{DEVICE_CLASSES_KEY}\\{class_name}\\{instance_name}"));
             let mut leaf = HKEY::default();
             if unsafe {
-                RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(leaf_w.as_ptr()), Some(0), KEY_READ, &mut leaf)
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(leaf_w.as_ptr()),
+                    Some(0),
+                    KEY_READ,
+                    &mut leaf,
+                )
             }
             .is_err()
             {
@@ -240,13 +259,17 @@ fn scan_registry() -> Vec<RegistryInstance> {
 /// Transport over the vendor KMDF driver's file interface.
 ///
 /// Wire-identical to the WinUSB path: 16-byte command headers, reads
-/// chunked at 0x200, writes at 0x400, 4-byte write status.
+/// chunked at 0x200, writes at 0x400, 4-byte write status. I/O is
+/// overlapped with a bounded wait per operation — the original waits
+/// forever, which turns a dead session into a permanently hung thread.
 pub struct DriverTransport {
     handle: HANDLE,
+    /// Per-operation wait timeout.
+    op_timeout: std::time::Duration,
 }
 
 impl DriverTransport {
-    /// Open the dongle instance identified by its registry symlink.
+    /// Open the dongle instance identified by its device-interface symlink.
     ///
     /// # Errors
     /// [`TransportError::Usb`] when `CreateFileW` fails (driver not loaded,
@@ -260,22 +283,75 @@ impl DriverTransport {
                 FILE_SHARE_MODE(3),
                 None,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
                 None,
             )
         };
         let handle = handle.map_err(|e| {
             TransportError::Usb(format!("CreateFileW on vendor driver interface: {e}"))
         })?;
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            op_timeout: std::time::Duration::from_secs(30),
+        })
+    }
+
+    /// Run one overlapped transfer with a bounded wait. On timeout the
+    /// pending I/O is cancelled so a dead session fails fast instead of
+    /// blocking forever (the original waits indefinitely on the event).
+    fn xfer(
+        &self,
+        write: Option<&[u8]>,
+        mut read: Option<&mut [u8]>,
+        kind: &str,
+    ) -> Result<u32, TransportError> {
+        let event = unsafe { CreateEventW(None, false, false, None) }
+            .map_err(|e| TransportError::Usb(format!("CreateEventW: {e}")))?;
+        let mut ov = OVERLAPPED::default();
+        ov.hEvent = event;
+        let mut transferred = 0u32;
+        #[allow(unused_assignments)]
+        let call = unsafe {
+                (None, None) => {
+                    return Err(TransportError::Protocol("xfer without a direction".into()));
+                }
+            }
+        };
+        // With FILE_FLAG_OVERLAPPED the call typically pends
+        // (ERROR_IO_PENDING = 0x8007_03E5).
+        let pending = match &call {
+            Ok(()) => false,
+            Err(e) if e.code().0 == 0x8007_03E5_u32 as i32 => true,
+            Err(e) => {
+                unsafe { let _ = CloseHandle(event); }
+                return Err(TransportError::Usb(format!("{kind}: {e}")));
+            }
+        };
+        if pending {
+            let wait = unsafe { WaitForSingleObject(event, self.op_timeout.as_millis() as u32) };
+            if wait == WAIT_EVENT(WAIT_TIMEOUT.0) {
+                unsafe {
+                    let _ = CancelIoEx(self.handle, Some(&ov));
+                    let _ = CloseHandle(event);
+                }
+                return Err(TransportError::Usb(format!(
+                    "{kind} timed out after {}s (device session likely re-enumerated)",
+                    self.op_timeout.as_secs()
+                )));
+            }
+            if wait != WAIT_EVENT(WAIT_OBJECT_0.0) {
+                unsafe { let _ = CloseHandle(event); }
+                return Err(TransportError::Usb(format!("{kind} wait failed")));
+            }
+        }
+        let result = unsafe { GetOverlappedResult(self.handle, &ov, &mut transferred, false) };
+        unsafe { let _ = CloseHandle(event); }
+        result.map_err(|e| TransportError::Usb(format!("{kind}: {e}")))?;
+        Ok(transferred)
     }
 
     fn write_raw(&self, data: &[u8]) -> Result<(), TransportError> {
-        let mut sent = 0u32;
-        let result = unsafe { WriteFile(self.handle, Some(data), Some(&mut sent), None) };
-        if let Err(e) = result {
-            return Err(TransportError::Usb(format!("WriteFile: {e}")));
-        }
+        let sent = self.xfer(Some(data), None, "WriteFile")?;
         if sent as usize != data.len() {
             return Err(TransportError::Usb(format!(
                 "short write: {sent} of {} bytes",
@@ -286,12 +362,7 @@ impl DriverTransport {
     }
 
     fn read_raw(&self, buf: &mut [u8]) -> Result<usize, TransportError> {
-        let mut got = 0u32;
-        let result = unsafe { ReadFile(self.handle, Some(buf), Some(&mut got), None) };
-        if let Err(e) = result {
-            return Err(TransportError::Usb(format!("ReadFile: {e}")));
-        }
-        Ok(got as usize)
+        Ok(self.xfer(None, Some(buf), "ReadFile")? as usize)
     }
 }
 
@@ -302,6 +373,11 @@ impl Drop for DriverTransport {
         }
     }
 }
+
+// SAFETY: DriverTransport only holds a kernel HANDLE, which is valid
+// process-wide and usable from any thread (each transfer uses the handle
+// sequentially).
+unsafe impl Send for DriverTransport {}
 
 impl Transport for DriverTransport {
     fn read_mem(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), TransportError> {
@@ -343,12 +419,9 @@ impl Transport for DriverTransport {
     }
 }
 
-/// Enumerate dongles bound to the vendor driver. The symlink doubles as the
+/// Enumerate dongles bound to the vendor driver (SetupDi primary, registry
+/// fallback). The symlink doubles as the
 /// [`crate::transport::DeviceId::DriverPath`] identity for reopening.
-///
-/// # Errors
-/// Never fails; registry/IO problems silently yield an empty list so the
-/// libusb path can still contribute devices.
 pub fn list_driver_devices() -> Vec<DeviceInfo> {
     let mut seen = std::collections::HashSet::new();
     let mut paths = setupdi_scan();
@@ -357,7 +430,6 @@ pub fn list_driver_devices() -> Vec<DeviceInfo> {
             paths.push(i.symlink);
         }
     }
-    // SetupDi 路径本身已含实例名,直接去重
     let mut uniq = Vec::new();
     for p in paths {
         if seen.insert(p.clone()) {
@@ -375,11 +447,6 @@ pub fn list_driver_devices() -> Vec<DeviceInfo> {
         .collect()
 }
 
-// SAFETY: DriverTransport only holds a kernel HANDLE, which is valid
-// process-wide and usable from any thread (each Transfer uses the handle
-// sequentially).
-unsafe impl Send for DriverTransport {}
-
 /// One diagnostic line for the 诊断 report.
 #[derive(Debug, Clone)]
 pub struct DiagLine {
@@ -392,8 +459,10 @@ pub struct DiagLine {
 fn enum_instance_service(instance_path: &str) -> Option<String> {
     let key_w = wide(instance_path);
     let mut key = HKEY::default();
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(key_w.as_ptr()), Some(0), KEY_READ, &mut key) }
-        .is_err()
+    if unsafe {
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(key_w.as_ptr()), Some(0), KEY_READ, &mut key)
+    }
+    .is_err()
     {
         return None;
     }
@@ -423,8 +492,9 @@ fn enum_instance_service(instance_path: &str) -> Option<String> {
 ///
 /// 1. `Enum\USB\<vidpid>\<instance>` — which function driver (Service) the
 ///    PnP manager bound, per dongle identity.
-/// 2. `DeviceClasses` — whether any device-interface symlink exists for
-///    the dongle (what `DriverTransport` opens).
+/// 2. `DeviceClasses` — registry interface matches (expected 0: the vendor
+///    driver registers none).
+/// 3. SetupDi raw device interface matches — the openable paths.
 pub fn diag_lines() -> Vec<DiagLine> {
     let mut out = Vec::new();
     for (vid, pid) in USB_IDS {
@@ -432,8 +502,10 @@ pub fn diag_lines() -> Vec<DiagLine> {
         let enum_path = format!("SYSTEM\\CurrentControlSet\\Enum\\USB\\{vidpid}");
         let key_w = wide(&enum_path);
         let mut key = HKEY::default();
-        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(key_w.as_ptr()), Some(0), KEY_READ, &mut key) }
-            .is_err()
+        if unsafe {
+            RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(key_w.as_ptr()), Some(0), KEY_READ, &mut key)
+        }
+        .is_err()
         {
             out.push(DiagLine {
                 level: "warn",
@@ -445,8 +517,19 @@ pub fn diag_lines() -> Vec<DiagLine> {
         loop {
             let mut buf = [0u16; 512];
             let mut len = buf.len() as u32;
-            if unsafe { RegEnumKeyExW(key, inst, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None) }
-                .is_err()
+            if unsafe {
+                RegEnumKeyExW(
+                    key,
+                    inst,
+                    Some(PWSTR(buf.as_mut_ptr())),
+                    &mut len,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .is_err()
             {
                 break;
             }
@@ -456,7 +539,9 @@ pub fn diag_lines() -> Vec<DiagLine> {
                 .unwrap_or_else(|| "<无 Service 值>".into());
             out.push(DiagLine {
                 level: "info",
-                message: format!("Enum\\USB\\{vidpid}\\{instance} → 绑定驱动 Service = {service}"),
+                message: format!(
+                    "Enum\\USB\\{vidpid}\\{instance} → 绑定驱动 Service = {service}"
+                ),
             });
         }
         unsafe { let _ = RegCloseKey(key); }
@@ -478,13 +563,18 @@ pub fn diag_lines() -> Vec<DiagLine> {
             message: format!("symlink: {}", m.symlink),
         });
     }
-    if matches.is_empty() {
+    let setupdi = setupdi_scan();
+    out.push(DiagLine {
+        level: if setupdi.is_empty() { "warn" } else { "info" },
+        message: format!(
+            "SetupDi 原始 USB 设备接口 (原版打开路径): 命中 {} 条",
+            setupdi.len()
+        ),
+    });
+    for p in &setupdi {
         out.push(DiagLine {
-            level: "warn",
-            message: String::from(
-                "DeviceClasses 无命中 → DriverTransport 没有可打开的接口;\
-                 若上面 Service 显示的不是 WinUSB,libusb 也无法打开,这就是打开失败的原因",
-            ),
+            level: "dbg",
+            message: format!("setupdi: {p}"),
         });
     }
     out
