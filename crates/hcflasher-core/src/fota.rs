@@ -137,6 +137,7 @@ impl Default for FlashOptions {
             external_ddr_script: None,
             skip_reset_gpio: false,
             alive_timeout: DEFAULT_ALIVE_TIMEOUT,
+            session_already_latched: false,
             reply_timeout: DEFAULT_REPLY_TIMEOUT,
         }
     }
