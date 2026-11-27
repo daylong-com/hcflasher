@@ -118,7 +118,7 @@ pub fn spawn_watcher(app: AppHandle) {
             let mut held = state.held.lock().expect("held lock");
             let dead: Vec<String> = held
                 .keys()
-                .filter(|k| !active.contains(k))
+                .filter(|k| !active.contains(*k))
                 .cloned()
                 .collect();
             for k in dead {
