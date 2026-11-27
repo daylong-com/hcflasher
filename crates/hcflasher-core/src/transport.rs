@@ -460,8 +460,11 @@ impl Transport for UsbTransport {
         Ok(())
     }
 
+    // NOTE: EXEC 的 wire 布局与读/写不同 —— 入口地址在 +4(addr 字段),
+    // +8(len)为 0。原版 FUN_00421150 的栈布局:{0x1993C0C1, entry, 0, 0}。
+    // 之前错把 entry 放进 +8,dongle 读到跳转地址 0,CPU 从不启动。
     fn exec(&mut self, entry: u32) -> Result<(), TransportError> {
-        self.write_raw(&header(CMD_EXEC_MAGIC, 0, entry))
+        self.write_raw(&header(CMD_EXEC_MAGIC, entry, 0))
     }
 }
 
@@ -486,7 +489,8 @@ mod tests {
         for (magic, addr, len) in [
             (CMD_READ_MAGIC, 0xA000_1000u32, 0x1234u32),
             (CMD_WRITE_MAGIC, 0x8000_0100, 0x1C),
-            (CMD_EXEC_MAGIC, 0, 0xA000_1000),
+            // EXEC: 入口地址在 addr 字段(+4),len 槽为 0(原版 FUN_00421150)
+            (CMD_EXEC_MAGIC, 0xA000_1000, 0),
         ] {
             let h = header(magic, addr, len);
             assert_eq!(h.len(), USB_CMD_HEADER_LEN);
