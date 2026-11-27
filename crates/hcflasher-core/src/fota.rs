@@ -195,12 +195,10 @@ pub fn flash_fota(
         transport.write_mem(DDR_FOTA_HEADER, firmware.header()?)?;
     }
     transport.write_mem(DDR_BOOT_FLAG, &0u32.to_le_bytes())?;
-    // 固件内嵌 updater 优先(原版语义),否则按芯片类型用内置镜像
-    let updater_owned = firmware.embedded_updater();
-    let updater: &[u8] = match &updater_owned {
-        Some(v) => v,
-        None => builtin_updater(chip),
-    };
+    // NOTE: 固件内嵌 updater 分区(0x805A8)疑似压缩/需转换格式(首字节
+    // 80 03 02 92,非裸 MIPS 加载镜像),EXEC 后目标无动作。先用 ELF 验证
+    // 过的内置裸镜像;内嵌格式的解包逆向完成后再切回。
+    let updater = builtin_updater(chip);
     transport.write_mem(DDR_UPDATER_ADDR, updater)?;
     on_event(FlashEvent::UpdaterWritten { bytes: updater.len() });
     on_event(FlashEvent::FotaMode { full });
