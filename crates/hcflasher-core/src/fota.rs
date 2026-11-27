@@ -221,11 +221,14 @@ pub fn flash_fota(
                 total,
             });
         }
-        // 采样校验:随机抽 4 个 1KiB 块读回比对,证明数据真实落在目标 DDR
+        // 采样校验:随机抽 4 个 1KiB 块读回比对,证明数据真实落在目标 DDR。
+        // 采样偏移与长度都对齐到 4 字节 —— 设备侧 DDR 读取按字访问,非对齐
+        // 读会返回错位数据造成假阳性。
         let mut seed = total ^ 0x9E37_79B9;
         for _ in 0..4 {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let off = (seed as usize) % (total as usize - 0x400);
+            let raw = (seed as usize) % (total as usize - 0x400);
+            let off = raw & !3; // 对齐采样起点
             let expect = &image[off..off + 0x400];
             let mut got = vec![0u8; 0x400];
             transport.read_mem(DDR_FOTA_FULL + off as u32, &mut got)?;
@@ -236,8 +239,25 @@ pub fn flash_fota(
                 ok,
             });
             if !ok {
+                // 失败模式诊断:第一个差异位置 + 两侧 16 字节十六进制 + 分类
+                let first_diff = got
+                    .iter()
+                    .zip(expect.iter())
+                    .position(|(g, e)| g != e)
+                    .unwrap_or(0);
+                let lo = first_diff.saturating_sub(8);
+                let hi = (first_diff + 8).min(0x400);
+                let got_hex: String = got[lo..hi].iter().map(|b| format!("{b:02x}")).collect();
+                let exp_hex: String = expect[lo..hi].iter().map(|b| format!("{b:02x}")).collect();
+                let kind = if got.iter().all(|&b| b == 0xFF) {
+                    "读回全 0xFF(区域未写入/被擦除?)"
+                } else if got.iter().all(|&b| b == 0x00) {
+                    "读回全 0x00(区域为空?)"
+                } else {
+                    "数据损坏或错位"
+                };
                 return Err(FlashError::Firmware(format!(
-                    "DDR 写入校验失败 @ {off:#010x}(读回数据与预期不符)"
+                    "DDR 写入校验失败 @ {off:#010x}+{first_diff:#x}: 期望 {exp_hex} / 实得 {got_hex}({kind})"
                 )));
             }
         }
