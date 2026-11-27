@@ -299,7 +299,7 @@ impl FlashEventPayload {
             ),
             FlashEvent::FotaWriteProgress { written, total } => {
                 let (written, total) = (*written, *total);
-                let percent = if total == 0 { 0 } else { (written * 100 / total).min(99) };
+                let percent = (written * 100).checked_div(total).unwrap_or(0).min(99);
                 Self::new(
                     device,
                     "fotawrite",
