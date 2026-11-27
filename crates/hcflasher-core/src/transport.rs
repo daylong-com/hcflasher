@@ -17,10 +17,19 @@ use crate::protocol::{
     USB_WRITE_CHUNK,
 };
 
-/// USB vendor/product IDs HCProgrammer matches during enumeration
-/// (`USB\VID_6871&PID_1700`, checked in `FUN_0041fbf0`).
-pub const USB_VID: u16 = 0x6871;
-pub const USB_PID: u16 = 0x1700;
+/// USB identities HCProgrammer accepts (both verified against the original):
+///
+/// - `VID_6871&PID_1700` — matched in the original's device enumeration
+///   (`FUN_0041fbf0`, HiChip's own VID, newer dongles).
+/// - `VID_1CBE&PID_0005` — the identity the HiChip16xxUSB.inf binds
+///   (TI Stellaris-based dongles); confirmed present in the field.
+pub const USB_IDS: &[(u16, u16)] = &[(0x6871, 0x1700), (0x1CBE, 0x0005)];
+
+/// Returns `true` when `(vid, pid)` is a dongle identity.
+#[must_use]
+pub fn is_dongle(vid: u16, pid: u16) -> bool {
+    USB_IDS.contains(&(vid, pid))
+}
 
 /// Errors from transports and device operations.
 #[derive(Debug, thiserror::Error)]
@@ -91,7 +100,7 @@ pub fn list_flash_devices() -> Result<Vec<DeviceInfo>, TransportError> {
         let Ok(desc) = device.device_descriptor() else {
             continue;
         };
-        if desc.vendor_id() != USB_VID || desc.product_id() != USB_PID {
+        if !is_dongle(desc.vendor_id(), desc.product_id()) {
             continue;
         }
         // Skip dongles without the bulk pair the protocol needs.
@@ -275,7 +284,7 @@ impl UsbTransport {
             let desc = device
                 .device_descriptor()
                 .map_err(|e| TransportError::Usb(e.to_string()))?;
-            if desc.vendor_id() != USB_VID || desc.product_id() != USB_PID {
+            if !is_dongle(desc.vendor_id(), desc.product_id()) {
                 continue;
             }
             let config = device
@@ -306,9 +315,9 @@ impl UsbTransport {
         let Some((device, out_ep, in_ep)) = found else {
             return Err(TransportError::Usb(match location {
                 Some((bus, addr)) => format!(
-                    "no USB device {USB_VID:#06x}:{USB_PID:#06x} at bus {bus} addr {addr}"
+                    "no HC dongle at bus {bus} addr {addr} (want any of {USB_IDS:?})"
                 ),
-                None => format!("no USB device {USB_VID:#06x}:{USB_PID:#06x} found"),
+                None => format!("no HC dongle found (want any of {USB_IDS:?})"),
             }));
         };
         Self::from_device(device, out_ep, in_ep)
@@ -397,8 +406,19 @@ impl Transport for UsbTransport {
 
 #[cfg(test)]
 mod tests {
-    use super::{header, MockTransport, Transport, TransportError, USB_CMD_HEADER_LEN};
+    use super::{header, is_dongle, MockTransport, Transport, TransportError, USB_CMD_HEADER_LEN};
     use crate::protocol::{CMD_EXEC_MAGIC, CMD_READ_MAGIC, CMD_WRITE_MAGIC};
+
+    #[test]
+    fn dongle_identity_matching() {
+        // HiChip VID (newer dongles) and the TI-Stellaris identity the INF
+        // binds — the one observed in the field.
+        assert!(is_dongle(0x6871, 0x1700));
+        assert!(is_dongle(0x1CBE, 0x0005));
+        // Near-misses must not match.
+        assert!(!is_dongle(0x1CBE, 0x0006));
+        assert!(!is_dongle(0x6870, 0x1700));
+    }
 
     #[test]
     fn header_layout() {

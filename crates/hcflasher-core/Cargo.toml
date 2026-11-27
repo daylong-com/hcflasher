@@ -9,5 +9,6 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
-rusb.workspace = true
+# vendored = libusb 静态编进二进制(Windows 上不再需要 libusb-1.0.dll)
+rusb = { version = "0.9", features = ["vendored"] }
 serde.workspace = true

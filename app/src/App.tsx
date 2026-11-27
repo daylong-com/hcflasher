@@ -227,7 +227,10 @@ export function App() {
           <h2>设备</h2>
           {devices.length === 0 ? (
             <div className="empty">
-              未发现 HCProgrammer USB 设备 (VID 6871 / PID 1700)。
+              未发现 HCProgrammer USB 烧录器。
+              <br />
+              支持的设备身份:VID_6871&amp;PID_1700 或 VID_1CBE&amp;PID_0005
+              (需已装 HiChip16xxUSB 驱动)。
               <br />
               请连接烧录器后点击"刷新设备"。
             </div>
