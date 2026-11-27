@@ -244,6 +244,13 @@ impl FlashEventPayload {
                 None,
                 LogLevel::Info,
             ),
+            FlashEvent::SessionLatched => Self::new(
+                device,
+                "latch",
+                String::from("0xA5 锁存写入完成,目标已保持在烧录会话"),
+                None,
+                LogLevel::Ok,
+            ),
             FlashEvent::CrcFixed { old, new } => Self::new(
                 device,
                 "crc",

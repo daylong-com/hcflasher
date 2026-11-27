@@ -101,6 +101,8 @@ pub enum FlashEvent {
     CrcFixed { old: u32, new: u32 },
     /// Whole-FOTA DDR download progress (full mode).
     FotaWriteProgress { written: u32, total: u32 },
+    /// 0xA5 latch written to the session GPIO register.
+    SessionLatched,
     /// Sampled read-back verification of the DDR download.
     VerifySlice { offset: u32, bytes: u32, ok: bool },
 }
@@ -151,6 +153,12 @@ pub fn flash_fota(
     options: &FlashOptions,
     on_event: &mut dyn FnMut(FlashEvent),
 ) -> Result<(), FlashError> {
+    // 0. 锁存烧录会话:单字节 0xA5 → 0xB8818A02(原版状态机
+    // FUN_00420860 在新会话建立时写入;成功后写 0x00 释放同一寄存器)。
+    // 没有这一步,目标会在枚举窗口超时后引导应用固件,EXEC 无效。
+    transport.write_mem(REG_GPIO_RESET, &[0xA5])?;
+    on_event(FlashEvent::SessionLatched);
+
     // 1. chip identification
     let mut id_buf = [0u8; 4];
     transport.read_mem(REG_CHIP_ID, &mut id_buf)?;
