@@ -11,6 +11,10 @@ publish.workspace = true
 name = "hcflasher_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# release 构建内嵌前端资源(frontendDist);绕过 tauri CLI 直接 cargo build 时需显式启用
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
