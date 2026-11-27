@@ -257,7 +257,7 @@ impl DriverTransport {
             CreateFileW(
                 PCWSTR(path.as_ptr()),
                 (GENERIC_READ | GENERIC_WRITE).0,
-                FILE_SHARE_MODE(0),
+                FILE_SHARE_MODE(3),
                 None,
                 OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL,

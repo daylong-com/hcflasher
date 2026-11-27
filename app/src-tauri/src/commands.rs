@@ -4,7 +4,7 @@
 //! thread per dongle and reports progress through the `flash://event`
 //! window event.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::thread::JoinHandle;
@@ -71,6 +71,11 @@ pub struct JobRegistry {
     /// Devices captured by the watcher and held open until a flash job
     /// claims them. Keyed by the device row id.
     held: Mutex<HashMap<String, Box<dyn Transport>>>,
+    /// Devices with a flash session in progress. The watcher must not
+    /// touch these: a second CreateFile on the same device can reset the
+    /// vendor driver's pipe state and invalidate the session handle
+    /// (observed as `ReadFile: 句柄无效` mid-flash).
+    active: Mutex<HashSet<String>>,
 }
 
 /// Spawn the always-on device watcher (Windows; other platforms no-op).
@@ -100,10 +105,51 @@ pub fn spawn_watcher(app: AppHandle) {
         );
     }
     let mut failed: HashSet<String> = HashSet::new();
+    let mut tick: u64 = 0;
     std::thread::spawn(move || loop {
-        // 快路径:只扫注册表(不走 rusb,保证 250ms 节奏)
+        tick += 1;
+        let state: State<'_, JobRegistry> = app.state();
+        // 会话互斥:烧写进行中的设备绝不开第二个句柄
+        let active = state.active.lock().expect("active lock").clone();
+        // 死句柄逐出:每 8 个 tick(~2s)对已持有句柄做一次廉价健康检查,
+        // 失败即逐出 —— dongle 重枚举后下一轮能重新捕获(复刻原版
+        // "打开 → 掉线 → 重开" 的收敛循环)。
+        if tick % 8 == 0 {
+            let mut held = state.held.lock().expect("held lock");
+            let dead: Vec<String> = held
+                .keys()
+                .filter(|k| !active.contains(k))
+                .cloned()
+                .collect();
+            for k in dead {
+                let Some(t) = held.remove(&k) else { continue };
+                let mut t = t;
+                let mut id = [0u8; 4];
+                match t.read_mem(hcflasher_core::protocol::REG_CHIP_ID, &mut id) {
+                    Ok(_) => {
+                        held.insert(k, t); // 仍活着,放回
+                    }
+                    Err(e) => {
+                        let _ = app.emit(
+                            "flash://event",
+                            FlashEventPayload::new(
+                                &k,
+                                "evicted",
+                                format!("持有句柄已失效,逐出待重新捕获: {e}"),
+                                None,
+                                LogLevel::Warn,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        // 快路径:只扫 SetupDi/注册表(不走 rusb,保证 250ms 节奏)
         for d in hcflasher_core::win_driver::list_driver_devices() {
             let Some(symlink) = d.path else { continue };
+            if active.contains(&symlink) {
+                continue;
+            }
             let state: State<'_, JobRegistry> = app.state();
             let mut held = state.held.lock().expect("held lock");
             if held.contains_key(&symlink) {
@@ -140,7 +186,7 @@ pub fn spawn_watcher(app: AppHandle) {
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(100));
     });
 }
 
@@ -371,6 +417,11 @@ pub fn flash_device(
         return Err("固件文件太小(不足 0x40 字节头)".into());
     }
     let job_key = key.clone();
+    state
+        .active
+        .lock()
+        .map_err(|_| "active registry poisoned")?
+        .insert(key.clone());
     // Prefer a device captured by the watcher (the brief enumeration window
     // has likely closed by now); fall back to opening fresh inside the job.
     let held = state
@@ -380,49 +431,80 @@ pub fn flash_device(
         .ok()
         .and_then(|mut h| h.remove(&key));
     let handle = std::thread::spawn(move || {
-        let mut transport = match held {
-            Some(t) => t,
-            None => match open_device(&device_id) {
-                Ok(t) => t,
+        // dongle 重枚举会销毁会话句柄(目标复位后 DDR 内容也全部丢失),
+        // 所以传输层中断后必须从头重跑整个流程 —— 与原版"断线 → 重新
+        // 打开 → 重新触发"的收敛循环等价。最多 3 次。
+        const MAX_ATTEMPTS: usize = 3;
+        let mut held = held;
+        let mut attempt = 0usize;
+        loop {
+            attempt += 1;
+            let mut transport = match held.take() {
+                Some(t) => t,
+                None => match open_device(&device_id) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let hint = if e.to_string().contains("not supported") {
+                            " (提示: 请使用设备列表里\"厂商驱动\"类型的条目)"
+                        } else {
+                            ""
+                        };
+                        let _ = app.emit(
+                            "flash://event",
+                            FlashEventPayload::new(
+                                &job_key,
+                                "failed",
+                                format!("打开设备失败: {e}{hint}"),
+                                None,
+                                LogLevel::Err,
+                            ),
+                        );
+                        break;
+                    }
+                },
+            };
+            let mut image = FirmwareImage::new(data.clone());
+            let app2 = app.clone();
+            let job_key2 = job_key.clone();
+            let mut on_event = move |e: FlashEvent| {
+                let _ = app2.emit("flash://event", FlashEventPayload::from_event(&job_key2, &e));
+            };
+            let options = FlashOptions::default();
+            let result = flash_fota(transport.as_mut(), &mut image, &options, &mut on_event);
+            match result {
+                Ok(()) => break,
                 Err(e) => {
-                    let hint = if e.to_string().contains("not supported") {
-                        " (提示: 请使用设备列表里\"厂商驱动\"类型的条目)"
-                    } else {
-                        ""
-                    };
+                    let retryable = matches!(e, hcflasher_core::fota::FlashError::Transport(_))
+                        && attempt < MAX_ATTEMPTS;
+                    if retryable {
+                        let _ = app.emit(
+                            "flash://event",
+                            FlashEventPayload::new(
+                                &job_key,
+                                "retry",
+                                format!(
+                                    "传输中断({e}) · 目标 USB 会话重枚举,等待设备回归后重试 {attempt}/{MAX_ATTEMPTS}"
+                                ),
+                                None,
+                                LogLevel::Warn,
+                            ),
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        continue;
+                    }
                     let _ = app.emit(
                         "flash://event",
                         FlashEventPayload::new(
                             &job_key,
                             "failed",
-                            format!("打开设备失败: {e}{hint}"),
+                            format!("烧写失败: {e}"),
                             None,
                             LogLevel::Err,
                         ),
                     );
-                    return;
+                    break;
                 }
-            },
-        };
-        let mut image = FirmwareImage::new(data);
-        let app2 = app.clone();
-        let job_key2 = job_key.clone();
-        let mut on_event = move |e: FlashEvent| {
-            let _ = app2.emit("flash://event", FlashEventPayload::from_event(&job_key2, &e));
-        };
-        let options = FlashOptions::default();
-        let result = flash_fota(transport.as_mut(), &mut image, &options, &mut on_event);
-        if let Err(e) = result {
-            let _ = app.emit(
-                "flash://event",
-                FlashEventPayload::new(
-                    &job_key,
-                    "failed",
-                    format!("烧写失败: {e}"),
-                    None,
-                    LogLevel::Err,
-                ),
-            );
+            }
         }
     });
     state
@@ -433,7 +515,7 @@ pub fn flash_device(
     Ok(key)
 }
 
-/// Reap finished worker threads (called opportunistically from the UI).
+/// Reap finished worker threads (called opportunistically from the UI). (called opportunistically from the UI).
 #[tauri::command]
 pub fn reap_jobs(state: State<'_, JobRegistry>) -> usize {
     let Ok(mut handles) = state.handles.lock() else {
@@ -449,6 +531,7 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
     builder.manage(JobRegistry {
         handles: Mutex::new(Vec::new()),
         held: Mutex::new(HashMap::new()),
+        active: Mutex::new(HashSet::new()),
     })
     .invoke_handler(tauri::generate_handler![
         list_devices,
