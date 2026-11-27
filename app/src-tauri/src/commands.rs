@@ -308,6 +308,17 @@ impl FlashEventPayload {
                     LogLevel::Info,
                 )
             }
+            FlashEvent::VerifySlice { offset, bytes, ok } => Self::new(
+                device,
+                "verify",
+                if *ok {
+                    format!("写入校验 ✓ @ {offset:#010x} ({bytes} 字节读回一致)")
+                } else {
+                    format!("写入校验 ✗ @ {offset:#010x}")
+                },
+                None,
+                if *ok { LogLevel::Ok } else { LogLevel::Err },
+            ),
             FlashEvent::Finished { code } => {
                 if *code == 0 {
                     Self::new(device, "finished", String::from("FINISH = 0 · 写复位 GPIO · 烧写成功 ✓"), Some(100), LogLevel::Ok)

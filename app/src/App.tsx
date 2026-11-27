@@ -525,7 +525,9 @@ export function App() {
               visibleLogs.map((l, i) => (
                 <div className={`ln ${l.level === "err" ? "err-line" : ""}`} key={i}>
                   <span className="t">{l.time}</span>
-                  <span className="d">{l.source}</span>
+                  <span className="d" title={l.source}>
+                    {shortDeviceName(l.source, l.source.startsWith("\\\\?\\") ? "driver" : l.source)}
+                  </span>
                   <span className={`lv ${l.level}`}>{LEVEL_TAG[l.level]}</span>
                   <span className="m">{l.message}</span>
                 </div>

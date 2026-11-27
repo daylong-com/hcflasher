@@ -101,6 +101,8 @@ pub enum FlashEvent {
     CrcFixed { old: u32, new: u32 },
     /// Whole-FOTA DDR download progress (full mode).
     FotaWriteProgress { written: u32, total: u32 },
+    /// Sampled read-back verification of the DDR download.
+    VerifySlice { offset: u32, bytes: u32, ok: bool },
 }
 
 /// Tunables for one flash run.
@@ -220,6 +222,26 @@ pub fn flash_fota(
                 written: off as u32,
                 total,
             });
+        }
+        // 采样校验:随机抽 4 个 1KiB 块读回比对,证明数据真实落在目标 DDR
+        let mut seed = total ^ 0x9E37_79B9;
+        for _ in 0..4 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let off = (seed as usize) % (total as usize - 0x400);
+            let expect = &image[off..off + 0x400];
+            let mut got = vec![0u8; 0x400];
+            transport.read_mem(DDR_FOTA_FULL + off as u32, &mut got)?;
+            let ok = got.as_slice() == expect;
+            on_event(FlashEvent::VerifySlice {
+                offset: off as u32,
+                bytes: 0x400,
+                ok,
+            });
+            if !ok {
+                return Err(FlashError::Firmware(format!(
+                    "DDR 写入校验失败 @ {off:#010x}(读回数据与预期不符)"
+                )));
+            }
         }
     }
 

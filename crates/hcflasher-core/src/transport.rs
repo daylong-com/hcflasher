@@ -244,9 +244,11 @@ impl Transport for MockTransport {
             .lock()
             .map_err(|_| TransportError::Protocol("mock lock poisoned".into()))?;
         for (i, b) in buf.iter_mut().enumerate() {
-            let word_addr = addr + (i as u32 / 4) * 4;
+            // 字寻址按有效字节地址对齐到字边界,支持非对齐起始的读
+            let effective = addr + i as u32;
+            let word_addr = effective & !3;
             let word = m.get(&word_addr).copied().unwrap_or(0);
-            *b = (word >> ((i as u32 % 4) * 8)) as u8;
+            *b = (word >> ((effective & 3) * 8)) as u8;
         }
         Ok(())
     }
@@ -258,10 +260,13 @@ impl Transport for MockTransport {
             .lock()
             .map_err(|_| TransportError::Protocol("mock lock poisoned".into()))?;
         for (i, b) in data.iter().enumerate() {
-            let word_addr = addr + (i as u32 / 4) * 4;
-            let mask = 0xFFu32 << ((i as u32 % 4) * 8);
+            // 写同样按有效字节地址对齐,与读对称
+            let effective = addr + i as u32;
+            let word_addr = effective & !3;
+            let shift = (effective & 3) * 8;
+            let mask = 0xFFu32 << shift;
             let entry = m.entry(word_addr).or_insert(0);
-            *entry = (*entry & !mask) | ((*b as u32) << ((i as u32 % 4) * 8));
+            *entry = (*entry & !mask) | ((*b as u32) << shift);
         }
         Ok(())
     }
