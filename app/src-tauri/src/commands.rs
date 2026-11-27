@@ -156,14 +156,33 @@ pub fn spawn_watcher(app: AppHandle) {
                 continue;
             }
             match hcflasher_core::win_driver::DriverTransport::open(&symlink) {
-                Ok(t) => {
+                Ok(mut t) => {
+                    // 与原版一致:会话建立即写 0xA5 锁存目标于烧录模式。
+                    // 锁存失败(设备刚离开)不保留句柄,下一轮重试。
+                    if let Err(e) =
+                        t.write_mem(hcflasher_core::protocol::REG_GPIO_RESET, &[0xA5])
+                    {
+                        if failed.insert(symlink.clone()) {
+                            let _ = app.emit(
+                                "flash://event",
+                                FlashEventPayload::new(
+                                    &symlink,
+                                    "hold-failed",
+                                    format!("0xA5 锁存失败(设备可能已离开,持续重试): {e}"),
+                                    None,
+                                    LogLevel::Warn,
+                                ),
+                            );
+                        }
+                        continue;
+                    }
                     held.insert(symlink.clone(), Box::new(t));
                     let _ = app.emit(
                         "device://held",
                         FlashEventPayload::new(
                             &symlink,
                             "held",
-                            String::from("发现厂商驱动设备,CreateFile 成功,句柄已持有 ✓"),
+                            String::from("发现厂商驱动设备,CreateFile 成功,0xA5 锁存 ✓,句柄已持有"),
                             None,
                             LogLevel::Ok,
                         ),
