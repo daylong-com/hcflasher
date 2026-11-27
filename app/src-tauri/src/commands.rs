@@ -487,8 +487,11 @@ pub fn flash_device(
         let mut attempt = 0usize;
         loop {
             attempt += 1;
+            let mut was_held = false;
             let mut transport = match held.take() {
-                Some(t) => t,
+                Some(t) => {
+                    was_held = true;
+                    t,
                 None => match open_device(&device_id) {
                     Ok(t) => t,
                     Err(e) => {
@@ -517,7 +520,11 @@ pub fn flash_device(
             let mut on_event = move |e: FlashEvent| {
                 let _ = app2.emit("flash://event", FlashEventPayload::from_event(&job_key2, &e));
             };
-            let options = FlashOptions::default();
+            let options = FlashOptions {
+                // watcher 捕获时已写 0xA5:会话内不重复锁存(原版每会话一次)
+                session_already_latched: was_held,
+                ..FlashOptions::default()
+            };
             let result = flash_fota(transport.as_mut(), &mut image, &options, &mut on_event);
             match result {
                 Ok(()) => break,

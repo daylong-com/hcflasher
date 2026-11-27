@@ -120,6 +120,9 @@ pub struct FlashOptions {
     pub skip_reset_gpio: bool,
     /// How long to wait for the updater's alive handshake.
     pub alive_timeout: Duration,
+    /// The transport was already latched (0xA5 written) when captured by
+    /// the watcher — the original writes it exactly once per session.
+    pub session_already_latched: bool,
     /// How long to wait for each control-mailbox reply before giving up.
     ///
     /// The original polls forever; a bounded wait turns a mid-flash device
@@ -154,10 +157,13 @@ pub fn flash_fota(
     on_event: &mut dyn FnMut(FlashEvent),
 ) -> Result<(), FlashError> {
     // 0. 锁存烧录会话:单字节 0xA5 → 0xB8818A02(原版状态机
-    // FUN_00420860 在新会话建立时写入;成功后写 0x00 释放同一寄存器)。
-    // 没有这一步,目标会在枚举窗口超时后引导应用固件,EXEC 无效。
-    transport.write_mem(REG_GPIO_RESET, &[0xA5])?;
-    on_event(FlashEvent::SessionLatched);
+    // FUN_00420860 在新会话建立时写入,且每个会话只写一次;成功后写
+    // 0x00 释放同一寄存器)。没有这一步,目标会在枚举窗口超时后引导
+    // 应用固件,EXEC 无效。watcher 捕获时已写过的会话不重复写。
+    if !options.session_already_latched {
+        transport.write_mem(REG_GPIO_RESET, &[0xA5])?;
+        on_event(FlashEvent::SessionLatched);
+    }
 
     // 1. chip identification
     let mut id_buf = [0u8; 4];
