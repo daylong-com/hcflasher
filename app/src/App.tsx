@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open, save } from "@tauri-apps/plugin-dialog";
 
 /** A dongle row as returned by the `list_devices` command. */
 export interface DeviceRow {
@@ -14,60 +15,82 @@ export interface DeviceRow {
   serial: string | null;
 }
 
-/** One line of the flashing log. */
+/** One log line. */
 export interface LogLine {
+  /** Timestamp HH:MM:SS.mmm (client-side, at append time). */
   time: string;
-  device: string;
-  kind: string;
+  /** Origin of the line: `watcher` or a device id. */
+  source: string;
+  /** Severity tag. */
+  level: "ok" | "info" | "warn" | "dbg" | "err";
   message: string;
 }
 
-const EVENT_NAME = "flash://event";
+/** Firmware facts from the `firmware_info` command. */
+interface FirmwareInfo {
+  size: number;
+  crc: number;
+  container: boolean;
+  ddrinfo: number | null;
+  mtime_unix: number | null;
+}
 
-/** Payload shape of the backend `flash://event` window event. */
+/** Payload shape of the backend `flash://event` / `device://held` events. */
 interface FlashEventPayload {
   device: string;
   kind: string;
   message: string;
   percent: number | null;
+  level: "Ok" | "Info" | "Warn" | "Debug" | "Err";
 }
 
-const deviceKey = (d: DeviceRow): string => d.id;
+const EVENT_NAME = "flash://event";
+const HELD_EVENT_NAME = "device://held";
 
-const kindClass = (kind: string): string => {
-  switch (kind) {
-    case "failed":
-      return "err";
-    case "finished":
-      return "ok";
-    case "chip":
-    case "ddr":
-    case "updater":
-    case "alive":
-      return "info";
-    default:
-      return "dim";
-  }
+const LEVEL_TAG: Record<LogLine["level"], string> = {
+  ok: "成功",
+  info: "信息",
+  warn: "警告",
+  dbg: "调试",
+  err: "失败",
 };
+
+/** Levels shown for each filter choice; dbg is hidden unless "全部". */
+const LEVEL_ORDER: Record<LogLine["level"], number> = { dbg: 0, info: 1, warn: 2, err: 3, ok: 1 };
 
 const now = (): string => {
   const d = new Date();
   const p = (n: number, w = 2): string => String(n).padStart(w, "0");
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+};
+
+const fmtSize = (n: number): string =>
+  n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MiB` : `${(n / 1024).toFixed(1)} KiB`;
+
+const fmtTime = (unix: number | null): string => {
+  if (unix === null) return "—";
+  const d = new Date(unix * 1000);
+  const p = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 };
 
 export function App() {
   const [devices, setDevices] = useState<DeviceRow[]>([]);
   const [firmwarePath, setFirmwarePath] = useState<string | null>(null);
   const [firmwareName, setFirmwareName] = useState<string>("");
-  const [firmwareSize, setFirmwareSize] = useState<number | null>(null);
+  const [fwInfo, setFwInfo] = useState<FirmwareInfo | null>(null);
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const [progress, setProgress] = useState<Map<string, number>>(new Map());
   const [logs, setLogs] = useState<LogLine[]>([]);
+  const [deviceFilter, setDeviceFilter] = useState<string>("all");
+  const [levelFilter, setLevelFilter] = useState<"all" | "info" | "warn">("all");
+  const [autoScroll, setAutoScroll] = useState<boolean>(true);
+  const [copied, setCopied] = useState<boolean>(false);
+  const [dragOver, setDragOver] = useState<boolean>(false);
   const logRef = useRef<HTMLDivElement>(null);
 
   const appendLog = useCallback((line: LogLine) => {
-    setLogs((prev) => [...prev.slice(-500), line]);
+    setLogs((prev) => [...prev.slice(-2000), line]);
   }, []);
 
   const refresh = useCallback(async () => {
@@ -77,83 +100,23 @@ export function App() {
     } catch (e) {
       appendLog({
         time: now(),
-        device: "-",
-        kind: "failed",
+        source: "watcher",
+        level: "err",
         message: `枚举设备失败: ${String(e)}`,
       });
     }
   }, [appendLog]);
 
-  useEffect(() => {
-    void refresh();
-    let unlisten: UnlistenFn | null = null;
-    let unlistenHeld: UnlistenFn | null = null;
-    let stop = false;
-    // 后台抢占到设备 → 立即刷新设备列表(不等 1s 轮询)
-    void listen<FlashEventPayload>("device://held", (e) => {
-      appendLog({
-        time: now(),
-        device: e.payload.device,
-        kind: "held",
-        message: e.payload.message,
-      });
-      void refresh();
-    }).then((fn) => {
-      if (stop) {
-        fn();
-      } else {
-        unlistenHeld = fn;
-      }
-    });
-    void listen<FlashEventPayload>(EVENT_NAME, (e) => {
-      const p = e.payload;
-      appendLog({
-        time: now(),
-        device: p.device,
-        kind: p.kind,
-        message: p.message,
-      });
-      const pct = p.percent;
-      if (pct !== null) {
-        setProgress((prev) => new Map(prev).set(p.device, pct));
-      }
-      if (p.kind === "finished" || p.kind === "failed") {
-        setBusy((prev) => {
-          const next = new Set(prev);
-          next.delete(p.device);
-          return next;
-        });
-        if (p.kind === "finished") {
-          setProgress((prev) => new Map(prev).set(p.device, 100));
-        }
-      }
-    }).then((fn) => {
-      if (stop) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
-    });
-    const reap = setInterval(() => {
-      void invoke("reap_jobs").catch(() => undefined);
-    }, 2000);
-    // 自动扫描:每秒枚举一次,抓住 dongle 上电/复位时的短暂枚举窗口
-    // (复刻原版"点复位即识别"的体验),保持设备列表常新。
-    const scan = setInterval(() => {
-      void refresh();
-    }, 1000);
-    return () => {
-      stop = true;
-      unlisten?.();
-      unlistenHeld?.();
-      clearInterval(reap);
-      clearInterval(scan);
-    };
-  }, [appendLog, refresh]);
-
-  useEffect(() => {
-    logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
-  }, [logs]);
+  const loadFirmware = useCallback(
+    (path: string) => {
+      setFirmwarePath(path);
+      setFirmwareName(path.split(/[\\/]/).pop() ?? path);
+      void invoke<FirmwareInfo>("firmware_info", { path })
+        .then(setFwInfo)
+        .catch(() => setFwInfo(null));
+    },
+    [],
+  );
 
   const pickFirmware = useCallback(async () => {
     const picked = await open({
@@ -165,24 +128,148 @@ export function App() {
       multiple: false,
     });
     if (typeof picked === "string") {
-      setFirmwarePath(picked);
-      setFirmwareName(picked.split(/[\\/]/).pop() ?? picked);
-      try {
-        const size = await invoke<number>("firmware_size", { path: picked });
-        setFirmwareSize(size);
-      } catch {
-        setFirmwareSize(null);
-      }
+      loadFirmware(picked);
     }
-  }, []);
+  }, [loadFirmware]);
+
+  // 拖入固件文件(Tauri 原生拖放事件)
+  useEffect(() => {
+    const promise = getCurrentWebview().onDragDropEvent((event) => {
+      if (event.payload.type === "over") {
+        setDragOver(true);
+      } else if (event.payload.type === "leave") {
+        setDragOver(false);
+      } else if (event.payload.type === "drop") {
+        setDragOver(false);
+        const first = event.payload.paths[0];
+        if (first) {
+          loadFirmware(first);
+          appendLog({
+            time: now(),
+            source: "firmware",
+            level: "info",
+            message: `固件已载入: ${first}`,
+          });
+        }
+      }
+    });
+    return () => {
+      void promise.then((fn) => fn());
+    };
+  }, [appendLog, loadFirmware]);
+
+  useEffect(() => {
+    void refresh();
+    const unlisteners: Promise<UnlistenFn>[] = [
+      listen<FlashEventPayload>(HELD_EVENT_NAME, (e) => {
+        appendLog({
+          time: now(),
+          source: "watcher",
+          level: "ok",
+          message: e.payload.message,
+        });
+        void refresh();
+      }),
+      listen<FlashEventPayload>(EVENT_NAME, (e) => {
+        const p = e.payload;
+        const level: LogLine["level"] =
+          p.level === "Ok" ? "ok"
+          : p.level === "Warn" ? "warn"
+          : p.level === "Debug" ? "dbg"
+          : p.level === "Err" ? "err"
+          : "info";
+        appendLog({ time: now(), source: p.device, level, message: p.message });
+        const pct = p.percent;
+        if (pct !== null) {
+          setProgress((prev) => new Map(prev).set(p.device, pct));
+        }
+        if (p.kind === "finished" || p.kind === "failed") {
+          setBusy((prev) => {
+            const next = new Set(prev);
+            next.delete(p.device);
+            return next;
+          });
+        }
+      }),
+    ];
+    const reap = setInterval(() => {
+      void invoke("reap_jobs").catch(() => undefined);
+    }, 2000);
+    // 自动扫描:抓住 dongle 上电/复位后的短暂枚举窗口
+    const scan = setInterval(() => {
+      void refresh();
+    }, 1000);
+    return () => {
+      void Promise.all(unlisteners.map((p) => p.then((fn) => fn())));
+      clearInterval(reap);
+      clearInterval(scan);
+    };
+  }, [appendLog, refresh]);
+
+  // 自动滚动
+  useEffect(() => {
+    if (autoScroll) {
+      logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
+    }
+  }, [logs, autoScroll]);
+
+  const visibleLogs = useMemo(() => {
+    return logs.filter((l) => {
+      if (deviceFilter !== "all" && l.source !== deviceFilter) {
+        return false;
+      }
+      if (levelFilter === "warn") {
+        return LEVEL_ORDER[l.level] >= LEVEL_ORDER.warn;
+      }
+      if (levelFilter === "info") {
+        return LEVEL_ORDER[l.level] >= LEVEL_ORDER.info;
+      }
+      return true;
+    });
+  }, [logs, deviceFilter, levelFilter]);
+
+  const logText = useMemo(
+    () =>
+      visibleLogs
+        .map((l) => `[${l.time}] [${l.source}] [${LEVEL_TAG[l.level]}] ${l.message}`)
+        .join("\n"),
+    [visibleLogs],
+  );
+
+  const copyLogs = useCallback(() => {
+    void navigator.clipboard
+      .writeText(logText)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      })
+      .catch(() => undefined);
+  }, [logText]);
+
+  const exportLogs = useCallback(async () => {
+    const path = await save({
+      title: "导出日志",
+      defaultPath: `hcflasher-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.log`,
+      filters: [{ name: "日志", extensions: ["log", "txt"] }],
+    });
+    if (path) {
+      await invoke("export_log", { path, content: logText });
+      appendLog({
+        time: now(),
+        source: "log",
+        level: "info",
+        message: `日志已导出到 ${path}`,
+      });
+    }
+  }, [appendLog, logText]);
 
   const startFlash = useCallback(
     (d: DeviceRow) => {
       if (!firmwarePath) {
         appendLog({
           time: now(),
-          device: d.id,
-          kind: "failed",
+          source: d.id,
+          level: "warn",
           message: "请先选择固件文件",
         });
         return;
@@ -190,6 +277,12 @@ export function App() {
       const key = d.id;
       setBusy((prev) => new Set(prev).add(key));
       setProgress((prev) => new Map(prev).set(key, 0));
+      appendLog({
+        time: now(),
+        source: key,
+        level: "info",
+        message: "用户点击\"开始烧写\" · 打开设备并启动 FOTA 流程",
+      });
       void invoke<string>("flash_device", {
         kind: d.kind,
         id: d.id,
@@ -197,8 +290,8 @@ export function App() {
       }).catch((e) => {
         appendLog({
           time: now(),
-          device: key,
-          kind: "failed",
+          source: key,
+          level: "err",
           message: `启动烧写失败: ${String(e)}`,
         });
         setBusy((prev) => {
@@ -211,114 +304,209 @@ export function App() {
     [appendLog, firmwarePath],
   );
 
+  const startAll = useCallback(() => {
+    devices.filter((d) => !busy.has(d.id)).forEach(startFlash);
+  }, [busy, devices, startFlash]);
+
+  const anyIdleDevice = devices.some((d) => !busy.has(d.id));
+
   return (
     <div className="shell">
       <header className="topbar">
         <div className="brand">
-          <span className="logo">HC</span>
+          <div className="logo">HC</div>
           <div>
             <h1>HCFlasher</h1>
-            <p>HiChip HC15xx/HC16xx · FOTA 烧录</p>
+            <p>HiChip HC15xx / HC16xx · FOTA 烧录 · USB</p>
           </div>
         </div>
-        <div className="topbar-actions">
-          <span className="conn-hint">{devices.length} 台设备</span>
-          <button className="btn ghost" onClick={() => void refresh()}>
+        <div className="top-right">
+          <div className="stat-pill">
+            <span className={`dot ${devices.length === 0 ? "off" : ""}`} />
+            {devices.length === 0
+              ? "未发现设备"
+              : `${devices.length} 台设备 · ${devices.length - busy.size} 台空闲`}
+          </div>
+          <button className="btn small" onClick={() => void refresh()}>
             刷新设备
           </button>
         </div>
       </header>
 
-      <main className="content">
-        <section className="panel firmware">
-          <h2>固件</h2>
-          <button className="btn primary" onClick={() => void pickFirmware()}>
-            选择固件文件
-          </button>
-          <div className="fw-meta">
-            {firmwarePath ? (
-              <>
-                <div className="fw-name">{firmwareName}</div>
-                <div className="fw-sub">
-                  {firmwareSize !== null
-                    ? `${(firmwareSize / 1024).toFixed(1)} KiB · CRC 由核心自动校验修复`
-                    : "已选择"}
+      <div className="main">
+        <div className="col">
+          {/* 固件 */}
+          <section className="card">
+            <div className="card-title">
+              固件 <span className="hint">支持拖入文件</span>
+            </div>
+            <div
+              className={`fw-drop ${dragOver ? "over" : ""}`}
+              onClick={() => void pickFirmware()}
+            >
+              {firmwarePath ? (
+                <>
+                  <div className="big">{firmwareName}</div>
+                  已加载 · 点击更换
+                </>
+              ) : (
+                <>
+                  <div className="big">点击选择固件文件</div>
+                  或把 .bin 直接拖到这里
+                </>
+              )}
+            </div>
+            {fwInfo && (
+              <div className="fw-info">
+                <div className="row">
+                  <span className="k">大小</span>
+                  <span className="v mono">
+                    {fwInfo.size.toLocaleString()} B ({fmtSize(fwInfo.size)})
+                  </span>
                 </div>
-              </>
+                <div className="row">
+                  <span className="k">CRC32 (自动修复)</span>
+                  <span className="v mono">0x{fwInfo.crc.toString(16).toUpperCase().padStart(8, "0")}</span>
+                </div>
+                <div className="row">
+                  <span className="k">容器格式</span>
+                  <span className="v mono">{fwInfo.container ? "0x5A5AA5A5 分区容器" : "raw 镜像"}</span>
+                </div>
+                <div className="row">
+                  <span className="k">ddrinfo 脚本</span>
+                  <span className="v mono">
+                    {fwInfo.ddrinfo !== null ? `@ 0x${fwInfo.ddrinfo.toString(16).padStart(8, "0")} ✓` : "未找到"}
+                  </span>
+                </div>
+                <div className="row">
+                  <span className="k">修改时间</span>
+                  <span className="v">{fmtTime(fwInfo.mtime_unix)}</span>
+                </div>
+              </div>
+            )}
+            <button
+              className="btn primary"
+              disabled={!firmwarePath || !anyIdleDevice}
+              onClick={startAll}
+            >
+              ▶ 全部开始
+            </button>
+          </section>
+
+          {/* 设备 */}
+          <section className="card devcard">
+            <div className="card-title">
+              设备 <span className="hint">点击选中</span>
+            </div>
+            {devices.length === 0 ? (
+              <div className="empty">
+                未发现 HCProgrammer USB 烧录器。
+                <br />
+                支持:VID_6871&amp;PID_1700 或 VID_1CBE&amp;PID_0005
+                <br />
+                (需已装 HiChip16xxUSB 驱动)。连接后按复位,
+                <br />
+                程序会在枚举窗口内自动抢占并持有设备。
+              </div>
             ) : (
-              <div className="fw-sub">尚未选择固件</div>
+              <div className="dev-list">
+                {devices.map((d) => {
+                  const key = d.id;
+                  const isBusy = busy.has(key);
+                  const pct = progress.get(key) ?? 0;
+                  const badgeCls = isBusy ? "busy" : d.kind === "driver" ? "held" : "idle";
+                  const badgeText = isBusy ? "烧写中" : d.kind === "driver" ? "已抢占" : "就绪";
+                  return (
+                    <div className="dev" key={key}>
+                      <div className="head">
+                        <span className="name" title={key}>
+                          {key.length > 34 ? `${key.slice(0, 34)}…` : key}
+                        </span>
+                        <span className={`badge ${badgeCls}`}>{badgeText}</span>
+                      </div>
+                      <div className="sub">
+                        {d.label}
+                        {d.serial ? ` · SN ${d.serial}` : ""}
+                      </div>
+                      <div className="track">
+                        <div className="fill" style={{ width: `${pct}%` }} />
+                      </div>
+                      <div className="foot">
+                        <span className="pct">{pct}%</span>
+                        <button
+                          className="btn small"
+                          disabled={isBusy || !firmwarePath}
+                          onClick={() => startFlash(d)}
+                        >
+                          开始烧写
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* 日志 */}
+        <section className="card logcard">
+          <div className="card-title">
+            日志
+            <div className="log-tools">
+              <select
+                value={deviceFilter}
+                onChange={(e) => setDeviceFilter(e.target.value)}
+              >
+                <option value="all">全部设备</option>
+                {devices.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.id.length > 28 ? `${d.id.slice(0, 28)}…` : d.id}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={levelFilter}
+                onChange={(e) => setLevelFilter(e.target.value as "all" | "info" | "warn")}
+              >
+                <option value="all">级别: 全部</option>
+                <option value="info">级别: 信息+</option>
+                <option value="warn">级别: 警告+</option>
+              </select>
+              <button
+                className="btn small"
+                onClick={() => setAutoScroll((v) => !v)}
+                title="自动滚动到底部"
+              >
+                自动滚动 {autoScroll ? "✓" : "✗"}
+              </button>
+              <button className="btn small" onClick={copyLogs}>
+                {copied ? "已复制 ✓" : "复制全部"}
+              </button>
+              <button className="btn small" onClick={() => void exportLogs()}>
+                导出 .log
+              </button>
+              <button className="btn small" onClick={() => setLogs([])}>
+                清空
+              </button>
+            </div>
+          </div>
+          <div className="logwrap" ref={logRef}>
+            {visibleLogs.length === 0 ? (
+              <div className="log-empty">等待事件… 日志支持选中复制,可用"复制全部/导出"存档</div>
+            ) : (
+              visibleLogs.map((l, i) => (
+                <div className={`ln ${l.level === "err" ? "err-line" : ""}`} key={i}>
+                  <span className="t">{l.time}</span>
+                  <span className="d">{l.source}</span>
+                  <span className={`lv ${l.level}`}>{LEVEL_TAG[l.level]}</span>
+                  <span className="m">{l.message}</span>
+                </div>
+              ))
             )}
           </div>
         </section>
-
-        <section className="panel devices">
-          <h2>设备</h2>
-          {devices.length === 0 ? (
-            <div className="empty">
-              未发现 HCProgrammer USB 烧录器。
-              <br />
-              支持的设备身份:VID_6871&amp;PID_1700 或 VID_1CBE&amp;PID_0005
-              (需已装 HiChip16xxUSB 驱动)。
-              <br />
-              请连接烧录器后点击"刷新设备"。
-            </div>
-          ) : (
-            <div className="device-grid">
-              {devices.map((d) => {
-                const key = deviceKey(d);
-                const isBusy = busy.has(key);
-                const pct = progress.get(key) ?? 0;
-                return (
-                  <div className="device-card" key={key}>
-                    <div className="device-head">
-                      <span className="device-id">#{key}</span>
-                      <span className="device-serial">{d.label}</span>
-                      <span className={`device-state ${isBusy ? "busy" : "idle"}`}>
-                        {isBusy ? "烧写中" : "就绪"}
-                      </span>
-                    </div>
-                    <div className="progress-track">
-                      <div className="progress-fill" style={{ width: `${pct}%` }} />
-                    </div>
-                    <div className="device-foot">
-                      <span className="pct">{pct}%</span>
-                      <button
-                        className="btn small"
-                        disabled={isBusy || !firmwarePath}
-                        onClick={() => startFlash(d)}
-                      >
-                        开始烧写
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      </main>
-
-      <section className="logpanel">
-        <div className="log-head">
-          <h2>日志</h2>
-          <button className="btn ghost small" onClick={() => setLogs([])}>
-            清空
-          </button>
-        </div>
-        <div className="log-scroll" ref={logRef}>
-          {logs.length === 0 ? (
-            <div className="log-empty">等待事件…</div>
-          ) : (
-            logs.map((l, i) => (
-              <div className="log-line" key={i}>
-                <span className="log-time">{l.time}</span>
-                <span className="log-dev">{l.device}</span>
-                <span className={`log-msg ${kindClass(l.kind)}`}>{l.message}</span>
-              </div>
-            ))
-          )}
-        </div>
-      </section>
+      </div>
     </div>
   );
 }

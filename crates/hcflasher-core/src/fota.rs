@@ -94,9 +94,11 @@ pub enum FlashEvent {
     /// Progress percentage reported by the device (0-99 until finish).
     Progress { percent: u8 },
     /// A firmware chunk was served to the device.
-    ChunkServed { offset: u32, bytes: usize },
+    ChunkServed { offset: u32, bytes: usize, dst: u32, crc: u32 },
     /// Device-side finish result (0 = success).
     Finished { code: i32 },
+    /// Firmware word-0 CRC recomputed before download.
+    CrcFixed { old: u32, new: u32 },
 }
 
 /// Tunables for one flash run.
@@ -155,7 +157,9 @@ pub fn flash_fota(
     on_event(FlashEvent::ChipId { id, family: chip.name() });
 
     // 2. firmware CRC fix-up (the device validates against it)
-    firmware.fix_crc();
+    let crc_before = firmware.stored_crc().unwrap_or(0);
+    let crc_after = firmware.fix_crc();
+    on_event(FlashEvent::CrcFixed { old: crc_before, new: crc_after });
     if firmware.size() < FOTA_HEADER_LEN {
         return Err(FlashError::Firmware(format!(
             "image too small: {} bytes",
@@ -314,6 +318,8 @@ fn serve_chunk(
     on_event(FlashEvent::ChunkServed {
         offset: req.offset,
         bytes: n as usize,
+        dst: req.dst,
+        crc,
     });
     Ok(())
 }

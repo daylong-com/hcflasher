@@ -84,6 +84,9 @@ pub struct JobRegistry {
 #[cfg(windows)]
 pub fn spawn_watcher(app: AppHandle) {
     use std::time::Duration;
+    // AppHandle::state() 需要 Manager trait;此函数仅在 Windows 编译,
+    // 导入放在函数内以免 Linux 构建出现未用导入。
+    use tauri::Manager;
     std::thread::spawn(move || loop {
         if let Ok(devices) = list_flash_devices() {
             let state: State<'_, JobRegistry> = app.state();
@@ -99,12 +102,13 @@ pub fn spawn_watcher(app: AppHandle) {
                     held.insert(symlink.clone(), Box::new(t));
                     let _ = app.emit(
                         "device://held",
-                        FlashEventPayload {
-                            device: symlink,
-                            kind: "held".into(),
-                            message: "已抢占并握住设备 (厂商驱动)".into(),
-                            percent: None,
-                        },
+                        FlashEventPayload::new(
+                            &symlink,
+                            "held",
+                            String::from("发现厂商驱动设备,CreateFile 成功,句柄已持有 ✓"),
+                            None,
+                            LogLevel::Ok,
+                        ),
                     );
                 }
             }
@@ -117,70 +121,116 @@ pub fn spawn_watcher(app: AppHandle) {
 #[cfg(not(windows))]
 pub fn spawn_watcher(_app: AppHandle) {}
 
+/// Log level of an event line, mirroring the UI's log tags.
+#[derive(Serialize, Clone, Copy)]
+pub enum LogLevel {
+    /// Success / completion.
+    Ok,
+    /// Normal progress.
+    Info,
+    /// Recoverable oddity worth seeing.
+    Warn,
+    /// High-frequency detail (chunk transfers).
+    Debug,
+    /// Failure.
+    Err,
+}
+
 /// Event payload pushed to the window (`flash://event`).
 #[derive(Serialize, Clone)]
 pub struct FlashEventPayload {
-    /// `bus:address` of the dongle the event belongs to.
+    /// Device row id the event belongs to.
     pub device: String,
     /// Event kind, e.g. `chip`, `progress`, `chunk`, `finished`, `failed`.
     pub kind: String,
-    /// Human-readable message.
+    /// Human-readable message with parameter values.
     pub message: String,
     /// Progress percentage when present (0-100).
     pub percent: Option<u8>,
+    /// Log level for the UI tag.
+    pub level: LogLevel,
 }
 
 impl FlashEventPayload {
+    fn new(device: &str, kind: &str, message: String, percent: Option<u8>, level: LogLevel) -> Self {
+        Self {
+            device: device.to_string(),
+            kind: kind.to_string(),
+            message,
+            percent,
+            level,
+        }
+    }
+
     fn from_event(device: &str, event: &FlashEvent) -> Self {
-        let (kind, message, percent) = match event {
-            FlashEvent::ChipId { id, family } => {
-                (String::from("chip"), format!("芯片识别 {family} (ID {id:#010x})"), None)
-            }
-            FlashEvent::DdrInit { ddr_size } => (
-                String::from("ddr"),
-                format!("DDR init 完成 (设备 DDR {ddr_size:#x} 字节)"),
+        match event {
+            FlashEvent::ChipId { id, family } => Self::new(
+                device,
+                "chip",
+                format!("读芯片 ID @ 0xB8800000 → {id:#010x} → {family}"),
                 None,
+                LogLevel::Info,
             ),
-            FlashEvent::UpdaterWritten { bytes } => (
-                String::from("updater"),
-                format!("Updater 已写入 DDR ({bytes} 字节)"),
+            FlashEvent::CrcFixed { old, new } => Self::new(
+                device,
+                "crc",
+                format!("固件 CRC 修复: {old:#010x} → {new:#010x}"),
                 None,
+                LogLevel::Info,
             ),
-            FlashEvent::FotaMode { full } => (
-                String::from("mode"),
+            FlashEvent::DdrInit { ddr_size } => Self::new(
+                device,
+                "ddr",
+                format!("DDR init 完成 · 设备 DDR = {ddr_size:#x} 字节"),
+                None,
+                LogLevel::Ok,
+            ),
+            FlashEvent::UpdaterWritten { bytes } => Self::new(
+                device,
+                "updater",
+                format!("写 updater ({bytes} 字节) → 0xA0001000"),
+                None,
+                LogLevel::Info,
+            ),
+            FlashEvent::FotaMode { full } => Self::new(
+                device,
+                "mode",
                 if *full {
-                    String::from("整包 FOTA 直写 DDR 模式")
+                    String::from("DDR 足够 → 整包 FOTA 直写 0xA0400000")
                 } else {
-                    String::from("仅预写 FOTA 头, 由设备端 updater 拉流")
+                    String::from("仅预写 0x40 字节 FOTA 头 → 0xA0000F00, 设备端拉流 (未测得 DDR 容量或容量偏小)")
                 },
                 None,
+                if *full { LogLevel::Info } else { LogLevel::Warn },
             ),
-            FlashEvent::UpdaterAlive => {
-                (String::from("alive"), String::from("设备端 updater 已就绪"), None)
-            }
-            FlashEvent::Progress { percent } => (
-                String::from("progress"),
-                format!("进度 {percent}%"),
-                Some(*percent),
-            ),
-            FlashEvent::ChunkServed { offset, bytes } => (
-                String::from("chunk"),
-                format!("已传输 {offset:#010x} 起 {bytes} 字节"),
+            FlashEvent::UpdaterAlive => Self::new(
+                device,
+                "alive",
+                String::from("0x800001FC = 0xEEEEAAAA · updater 已就绪"),
                 None,
+                LogLevel::Ok,
+            ),
+            FlashEvent::Progress { percent } => Self::new(
+                device,
+                "progress",
+                format!("进度 {percent}% (设备端回报)"),
+                Some(*percent),
+                LogLevel::Info,
+            ),
+            FlashEvent::ChunkServed { offset, bytes, dst, crc } => Self::new(
+                device,
+                "chunk",
+                format!("chunk offset={offset:#010x} nbytes={bytes:#x} dst={dst:#010x} crc={crc:#010x}"),
+                None,
+                LogLevel::Debug,
             ),
             FlashEvent::Finished { code } => {
                 if *code == 0 {
-                    (String::from("finished"), String::from("升级成功"), Some(100))
+                    Self::new(device, "finished", String::from("FINISH = 0 · 写复位 GPIO · 烧写成功 ✓"), Some(100), LogLevel::Ok)
                 } else {
-                    (String::from("finished"), format!("设备返回错误码 {code:#x}"), None)
+                    Self::new(device, "finished", format!("FINISH = {code:#x} · 设备报错"), None, LogLevel::Err)
                 }
             }
-        };
-        Self {
-            device: device.to_string(),
-            kind,
-            message,
-            percent,
         }
     }
 }
@@ -193,6 +243,50 @@ pub fn firmware_size(path: String) -> Result<u64, String> {
         return Err("不是常规文件".into());
     }
     Ok(meta.len())
+}
+
+/// Firmware metadata for the firmware card: size, fixed CRC, container
+/// marker, `ddrinfo` location and modification time.
+#[tauri::command]
+pub fn firmware_info(path: String) -> Result<FirmwareInfo, String> {
+    use hcflasher_core::firmware::FirmwareImage;
+
+    let meta = std::fs::metadata(&path).map_err(|e| format!("读取文件失败: {e}"))?;
+    if !meta.is_file() {
+        return Err("不是常规文件".into());
+    }
+    let data = std::fs::read(&path).map_err(|e| format!("读取文件失败: {e}"))?;
+    let mut image = FirmwareImage::new(data);
+    let crc = image.fix_crc();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    Ok(FirmwareInfo {
+        size: image.size(),
+        crc,
+        container: image.is_container(),
+        ddrinfo: image.ddrinfo_offset(),
+        mtime_unix: mtime,
+    })
+}
+
+/// Serialized [`hcflasher_core::firmware`] facts shown on the firmware card.
+#[derive(Serialize)]
+pub struct FirmwareInfo {
+    size: usize,
+    crc: u32,
+    container: bool,
+    ddrinfo: Option<usize>,
+    mtime_unix: Option<u64>,
+}
+
+/// Persist an exported log file chosen through the save dialog.
+#[tauri::command]
+pub fn export_log(path: String, content: String) -> Result<String, String> {
+    std::fs::write(&path, content).map_err(|e| format!("写入日志失败: {e}"))?;
+    Ok(path)
 }
 
 /// Start flashing `firmware_path` on the dongle identified by
@@ -247,12 +341,13 @@ pub fn flash_device(
                     };
                     let _ = app.emit(
                         "flash://event",
-                        FlashEventPayload {
-                            device: job_key.clone(),
-                            kind: "failed".into(),
-                            message: format!("打开设备失败: {e}{hint}"),
-                            percent: None,
-                        },
+                        FlashEventPayload::new(
+                            &job_key,
+                            "failed",
+                            format!("打开设备失败: {e}{hint}"),
+                            None,
+                            LogLevel::Err,
+                        ),
                     );
                     return;
                 }
@@ -269,12 +364,13 @@ pub fn flash_device(
         if let Err(e) = result {
             let _ = app.emit(
                 "flash://event",
-                FlashEventPayload {
-                    device: job_key,
-                    kind: "failed".into(),
-                    message: format!("烧写失败: {e}"),
-                    percent: None,
-                },
+                FlashEventPayload::new(
+                    &job_key,
+                    "failed",
+                    format!("烧写失败: {e}"),
+                    None,
+                    LogLevel::Err,
+                ),
             );
         }
     });
@@ -306,6 +402,8 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
     .invoke_handler(tauri::generate_handler![
         list_devices,
         firmware_size,
+        firmware_info,
+        export_log,
         flash_device,
         reap_jobs,
     ])

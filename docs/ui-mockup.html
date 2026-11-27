@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>HCFlasher v0.2 UI 效果图</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0b0e14;
+    --bg-soft: #12161f;
+    --panel: #161b26;
+    --panel-2: #1a2030;
+    --edge: #232b3d;
+    --edge-hi: #2f3a54;
+    --text: #e8ebf4;
+    --dim: #9aa3b8;
+    --faint: #6b7488;
+    --accent: #5b8cff;
+    --accent-2: #3ddbb8;
+    --ok: #4ade80;
+    --warn: #fbbf24;
+    --err: #f87171;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background:
+      radial-gradient(1100px 500px at 85% -8%, rgba(91,140,255,.13), transparent 55%),
+      radial-gradient(900px 450px at -8% 108%, rgba(61,219,184,.09), transparent 55%),
+      var(--bg);
+    color: var(--text);
+    font-family: "Inter","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+    font-size: 14px;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    padding: 16px 20px;
+    gap: 12px;
+    overflow: hidden;
+  }
+
+  /* ── 顶栏 ─────────────────────────── */
+  .topbar { display: flex; align-items: center; justify-content: space-between; flex: none; }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 40px; height: 40px; border-radius: 11px;
+    display: grid; place-items: center;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    font-weight: 800; font-size: 14px; color: #fff;
+    box-shadow: 0 6px 16px rgba(91,140,255,.35);
+  }
+  .brand h1 { font-size: 17px; font-weight: 700; letter-spacing: .2px; }
+  .brand p { font-size: 12px; color: var(--dim); margin-top: 2px; }
+  .top-right { display: flex; align-items: center; gap: 10px; }
+  .stat-pill {
+    display: flex; align-items: center; gap: 8px;
+    background: var(--panel); border: 1px solid var(--edge);
+    padding: 7px 14px; border-radius: 999px; font-size: 12px; color: var(--dim);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.off { background: var(--faint); box-shadow: none; }
+
+  /* ── 主体两栏 ─────────────────────── */
+  .main { display: grid; grid-template-columns: 320px 1fr; gap: 12px; flex: 1; min-height: 0; }
+  .col { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--edge);
+    border-radius: var(--radius); padding: 16px;
+    display: flex; flex-direction: column; gap: 12px; min-height: 0;
+  }
+  .card-title {
+    font-size: 11px; font-weight: 700; letter-spacing: 1px;
+    text-transform: uppercase; color: var(--dim);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .card-title .hint { font-weight: 400; letter-spacing: 0; text-transform: none; color: var(--faint); font-size: 11px; }
+
+  /* 固件卡 */
+  .fw-drop {
+    border: 1.5px dashed var(--edge-hi); border-radius: 10px;
+    padding: 18px 14px; text-align: center; color: var(--dim); font-size: 12.5px;
+    cursor: pointer; transition: border-color .15s;
+  }
+  .fw-drop:hover { border-color: var(--accent); color: var(--text); }
+  .fw-drop .big { font-size: 13px; color: var(--text); font-weight: 600; margin-bottom: 4px; }
+  .fw-info {
+    background: var(--bg-soft); border: 1px solid var(--edge); border-radius: 10px;
+    padding: 12px 14px; font-size: 12.5px; display: grid; gap: 7px;
+  }
+  .fw-info .row { display: flex; justify-content: space-between; gap: 10px; }
+  .fw-info .k { color: var(--faint); flex: none; }
+  .fw-info .v { color: var(--text); text-align: right; word-break: break-all; font-variant-numeric: tabular-nums; }
+  .fw-info .v.mono { font-family: "JetBrains Mono", Consolas, monospace; }
+
+  .btn {
+    border: 1px solid var(--edge); background: var(--bg-soft); color: var(--text);
+    border-radius: 9px; padding: 8px 14px; font-size: 12.5px; cursor: pointer;
+    transition: all .12s;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--edge-hi); background: var(--panel-2); }
+  .btn:disabled { opacity: .4; cursor: not-allowed; }
+  .btn.primary {
+    background: linear-gradient(135deg, var(--accent), #4a76ee);
+    border: none; color: #fff; font-weight: 600;
+    padding: 11px; font-size: 13.5px; border-radius: 10px;
+  }
+  .btn.primary:hover:not(:disabled) { filter: brightness(1.1); }
+  .btn.small { padding: 5px 10px; font-size: 11.5px; border-radius: 7px; }
+
+  /* 设备卡 */
+  .dev-list { display: flex; flex-direction: column; gap: 10px; overflow-y: auto; min-height: 0; }
+  .dev {
+    background: var(--bg-soft); border: 1px solid var(--edge); border-radius: 11px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 9px;
+    position: relative;
+  }
+  .dev.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), 0 4px 14px rgba(91,140,255,.12); }
+  .dev .head { display: flex; align-items: center; gap: 8px; }
+  .dev .name { font-weight: 700; font-size: 13px; }
+  .badge {
+    font-size: 10.5px; padding: 3px 9px; border-radius: 999px; font-weight: 600;
+  }
+  .badge.held { color: var(--accent-2); background: rgba(61,219,184,.12); }
+  .badge.busy { color: var(--accent); background: rgba(91,140,255,.15); }
+  .badge.idle { color: var(--dim); background: rgba(255,255,255,.06); }
+  .badge.err  { color: var(--err); background: rgba(248,113,113,.12); }
+  .dev .sub { font-size: 11px; color: var(--faint); font-family: "JetBrains Mono", Consolas, monospace; user-select: text; }
+  .track { height: 6px; background: rgba(255,255,255,.06); border-radius: 999px; overflow: hidden; }
+  .fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); border-radius: 999px; transition: width .25s; }
+  .dev .foot { display: flex; align-items: center; justify-content: space-between; }
+  .dev .pct { font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
+
+  .empty { color: var(--faint); font-size: 12.5px; line-height: 1.9; padding: 16px 4px; text-align: center; }
+
+  /* ── 日志区 ───────────────────────── */
+  .logcard { flex: 1; min-height: 0; }
+  .log-tools { display: flex; align-items: center; gap: 8px; }
+  .log-tools select {
+    background: var(--bg-soft); color: var(--text); border: 1px solid var(--edge);
+    border-radius: 7px; font-size: 11.5px; padding: 4px 8px; outline: none;
+  }
+  .logwrap {
+    flex: 1; min-height: 0; overflow-y: auto;
+    background: var(--bg); border: 1px solid var(--edge); border-radius: 10px;
+    font-family: "JetBrains Mono","Cascadia Mono",Consolas,monospace; font-size: 12px;
+    line-height: 1.75; padding: 10px 12px;
+    user-select: text;        /* ← 日志可复制 */
+    cursor: text;
+  }
+  .logwrap::-webkit-scrollbar { width: 10px; }
+  .logwrap::-webkit-scrollbar-thumb { background: rgba(255,255,255,.08); border-radius: 999px; }
+  .ln { display: flex; gap: 10px; white-space: pre-wrap; word-break: break-all; }
+  .ln:hover { background: rgba(255,255,255,.03); }
+  .ln .t { color: var(--faint); flex: none; }
+  .ln .d { color: var(--accent); flex: none; min-width: 52px; }
+  .ln .lv { flex: none; min-width: 44px; font-weight: 700; }
+  .lv.info { color: var(--accent-2); }
+  .lv.ok   { color: var(--ok); }
+  .lv.warn { color: var(--warn); }
+  .lv.err  { color: var(--err); }
+  .lv.dbg  { color: var(--faint); }
+  .ln .m { color: var(--text); }
+  .ln .m.dim { color: var(--dim); }
+  .ln.err-line .m { color: var(--err); }
+
+  ::-webkit-scrollbar { width: 10px; }
+  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,.08); border-radius: 999px; }
+</style>
+</head>
+<body>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">HC</div>
+      <div>
+        <h1>HCFlasher</h1>
+        <p>HiChip HC15xx / HC16xx · FOTA 烧录 · USB</p>
+      </div>
+    </div>
+    <div class="top-right">
+      <div class="stat-pill"><span class="dot"></span> 2 台设备已抢占</div>
+      <button class="btn small">刷新设备</button>
+      <button class="btn small">关于</button>
+    </div>
+  </header>
+
+  <div class="main">
+    <div class="col">
+      <!-- 固件 -->
+      <section class="card">
+        <div class="card-title">固件 <span class="hint">支持拖入文件</span></div>
+        <div class="fw-drop">
+          <div class="big">HC16XX_FOTA_V1.2.7.bin</div>
+          已加载 · 点击更换
+        </div>
+        <div class="fw-info">
+          <div class="row"><span class="k">大小</span><span class="v mono">548,864 B (536.0 KiB)</span></div>
+          <div class="row"><span class="k">CRC32 (自动修复)</span><span class="v mono">0x3F2A91C4</span></div>
+          <div class="row"><span class="k">容器格式</span><span class="v mono">0x5A5AA5A5 分区容器</span></div>
+          <div class="row"><span class="k">ddrinfo 脚本</span><span class="v mono">@ 0x00000040 ✓</span></div>
+          <div class="row"><span class="k">修改时间</span><span class="v">2025-11-20 14:33:08</span></div>
+        </div>
+        <button class="btn primary" disabled>▶ 全部开始</button>
+      </section>
+
+      <!-- 设备 -->
+      <section class="card" style="flex:1">
+        <div class="card-title">设备 <span class="hint">点击选中</span></div>
+        <div class="dev-list">
+          <div class="dev selected">
+            <div class="head">
+              <span class="name">#USB#VID_1CBE&PID_0005#5&2b2acf…</span>
+              <span class="badge held">已抢占</span>
+            </div>
+            <div class="sub">厂商驱动 HiChip16xxUSB · 句柄已持有</div>
+            <div class="track"><div class="fill" style="width:100%"></div></div>
+            <div class="foot"><span class="pct">100%</span><button class="btn small">开始烧写</button></div>
+          </div>
+          <div class="dev">
+            <div class="head">
+              <span class="name">#USB#VID_1CBE&PID_0005#5&1d34ca…</span>
+              <span class="badge busy">烧写中</span>
+            </div>
+            <div class="sub">厂商驱动 HiChip16xxUSB · 烧写线程运行中</div>
+            <div class="track"><div class="fill" style="width:64%"></div></div>
+            <div class="foot"><span class="pct">64%</span><button class="btn small" disabled>开始烧写</button></div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- 日志 -->
+    <section class="card logcard">
+      <div class="card-title">
+        日志
+        <div class="log-tools">
+          <select>
+            <option>全部设备</option>
+            <option>#USB#VID_1CBE&PID_0005#5&2b2acf…</option>
+          </select>
+          <select>
+            <option>级别: 全部</option>
+            <option>级别: 信息+</option>
+            <option>级别: 警告+</option>
+          </select>
+          <button class="btn small">自动滚动 ✓</button>
+          <button class="btn small">复制全部</button>
+          <button class="btn small">导出 .log</button>
+          <button class="btn small">清空</button>
+        </div>
+      </div>
+      <div class="logwrap" id="log">
+        <div class="ln"><span class="t">14:32:51.203</span><span class="d">watcher</span><span class="lv dbg">调试</span><span class="m dim">注册表扫描 DeviceClasses… 命中 3 条实例</span></div>
+        <div class="ln"><span class="t">14:32:51.244</span><span class="d">watcher</span><span class="lv info">信息</span><span class="m">发现厂商驱动设备 #…2b2acf,立即打开并持有句柄</span></div>
+        <div class="ln"><span class="t">14:32:51.281</span><span class="d">watcher</span><span class="lv ok">成功</span><span class="m">句柄已持有 ✓ (CreateFile 成功,GENERIC_READ|WRITE)</span></div>
+        <div class="ln"><span class="t">14:32:55.010</span><span class="d">watcher</span><span class="lv warn">警告</span><span class="m dim">注册表实例 #…1d34ca 打开失败 (设备不存在),250ms 后重试</span></div>
+        <div class="ln"><span class="t">14:33:02.765</span><span class="d">#…1d34ca</span><span class="lv info">信息</span><span class="m">用户点击"开始烧写" · 使用已持有句柄</span></div>
+        <div class="ln"><span class="t">14:33:02.790</span><span class="d">#…1d34ca</span><span class="lv info">信息</span><span class="m">读芯片 ID @ 0xB8800000 → 0x16000231 → HC16xx</span></div>
+        <div class="ln"><span class="t">14:33:02.811</span><span class="d">#…1d34ca</span><span class="lv info">信息</span><span class="m">固件 CRC 修复: 0x00000000 → 0x3F2A91C4</span></div>
+        <div class="ln"><span class="t">14:33:02.850</span><span class="d">#…1d34ca</span><span class="lv info">信息</span><span class="m">DDR init: ddrinfo 脚本 @ 0x40,14 条寄存器操作</span></div>
+        <div class="ln"><span class="t">14:33:03.912</span><span class="d">#…1d34ca</span><span class="lv ok">成功</span><span class="m">DDR init 完成 · 设备 DDR = 0x04000000 (64 MiB) · 走整包直写模式</span></div>
+        <div class="ln"><span class="t">14:33:04.033</span><span class="d">#…1d34ca</span><span class="lv info">信息</span><span class="m">写 boot 参数: size@1F0=0x86000 · dst@1F4=0xA0400000 · opts@1F8=0xAAAA5555 · magic@1EC=0xABCD1234</span></div>
+        <div class="ln"><span class="t">14:33:04.201</span><span class="d">#…1d34ca</span><span class="lv info">信息</span><span class="m">写 updater (hc16xx_jtag_updater.bin, 526,232 B) → 0xA0001000</span></div>
+        <div class="ln"><span class="t">14:33:05.477</span><span class="d">#…1d34ca</span><span class="lv info">信息</span><span class="m">EXEC @ 0xA0001000,等待存活魔数 (超时 10s)</span></div>
+        <div class="ln"><span class="t">14:33:06.902</span><span class="d">#…1d34ca</span><span class="lv ok">成功</span><span class="m">0x800001FC = 0xEEEEAAAA · updater 已就绪</span></div>
+        <div class="ln"><span class="t">14:33:07.110</span><span class="d">#…1d34ca</span><span class="lv info">信息</span><span class="m">信箱: START(0x1000) 已发送,进入数据流循环</span></div>
+        <div class="ln"><span class="t">14:33:07.433</span><span class="d">#…1d34ca</span><span class="lv dbg">调试</span><span class="m dim">chunk: offset=0x00000000 nbytes=0x1000 dst=0xA0400000 crc=0x…</span></div>
+        <div class="ln"><span class="t">14:33:08.208</span><span class="d">#…1d34ca</span><span class="lv info">信息</span><span class="m">进度 25% (设备端回报)</span></div>
+        <div class="ln"><span class="t">14:33:10.551</span><span class="d">#…1d34ca</span><span class="lv info">信息</span><span class="m">进度 64% · 已传输 0x36000/0x86000 字节</span></div>
+        <div class="ln"><span class="t">14:33:12.480</span><span class="d">#…1d34ca</span><span class="lv info">信息</span><span class="m">进度 ≥99% · 发送 FINISH(0x1002) 校验</span></div>
+        <div class="ln"><span class="t">14:33:13.150</span><span class="d">#…1d34ca</span><span class="lv ok">成功</span><span class="m">FINISH = 0x00000000 · 写复位 GPIO 0xB8818A02 ← 0x00 · 烧写成功 ✓</span></div>
+      </div>
+    </section>
+  </div>
+
+<script>
+  // 效果图:演示交互(进度推进 + 新日志),实际程序里由 Rust 后端驱动
+  let pct = 64;
+  const track = document.querySelectorAll('.fill')[1];
+  const pctLabel = document.querySelectorAll('.pct')[1];
+  const log = document.getElementById('log');
+  const timer = setInterval(() => {
+    pct = Math.min(99, pct + 1);
+    track.style.width = pct + '%';
+    pctLabel.textContent = pct + '%';
+  }, 400);
+</script>
+</body>
+</html>
