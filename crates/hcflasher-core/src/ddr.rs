@@ -211,9 +211,8 @@ mod tests {
     use super::{decode_entry, resolve_addr, run_script, DdrError, Opcode};
     use crate::protocol::{DDRINFO_END, DDRINFO_MAGIC};
     use crate::transport::{MockTransport, Transport, TransportError};
-    use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
     fn script(entries: &[[u32; 4]]) -> Vec<u32> {
         let mut v = vec![DDRINFO_MAGIC, 0, 0, 0];
@@ -225,9 +224,10 @@ mod tests {
     }
 
     /// Test transport whose reads come from a caller-maintained map, so
-    /// polling opcodes can observe writes.
+    /// polling opcodes can observe writes. (`Arc<Mutex>` keeps the type
+    /// `Send`, matching the `Transport: Send` supertrait.)
     struct MapTransport {
-        mem: Rc<RefCell<HashMap<u32, u32>>>,
+        mem: Arc<Mutex<HashMap<u32, u32>>>,
         fail_reads: bool,
     }
 
@@ -236,7 +236,7 @@ mod tests {
             if self.fail_reads {
                 return Err(TransportError::Usb("forced".into()));
             }
-            let val = self.mem.borrow().get(&addr).copied().unwrap_or(0);
+            let val = self.mem.lock().expect("lock").get(&addr).copied().unwrap_or(0);
             for (i, b) in buf.iter_mut().enumerate().take(4) {
                 *b = (val >> (i * 8)) as u8;
             }
@@ -252,7 +252,7 @@ mod tests {
             let mut val = [0u8; 4];
             val[..data.len()].copy_from_slice(data);
             let v = u32::from_le_bytes(val);
-            self.mem.borrow_mut().insert(addr, v);
+            self.mem.lock().expect("lock").insert(addr, v);
             Ok(())
         }
 
@@ -297,8 +297,8 @@ mod tests {
 
     #[test]
     fn writes_apply_and_ddr_size_derived() {
-        let mem = Rc::new(RefCell::new(HashMap::new()));
-        let mut t = MapTransport { mem: Rc::clone(&mem), fail_reads: false };
+        let mem = Arc::new(Mutex::new(HashMap::new()));
+        let mut t = MapTransport { mem: Arc::clone(&mem), fail_reads: false };
         let s = script(&[
             [0x32, 0x0001_0000, 0x02, 0], // write ddr-size reg: (0x10<<2)<<0x14 = 64 MiB
             [8, 0x0000_0010, 0x5A, 0],    // byte write to bank0+0x10
@@ -306,34 +306,34 @@ mod tests {
         ]);
         let size = run_script(&mut t, &s).expect("script runs");
         assert_eq!(size, 0x0400_0000);
-        assert_eq!(mem.borrow()[&0xB880_0010], 0x5A);
+        assert_eq!(mem.lock().expect("lock")[&0xB880_0010], 0x5A);
     }
 
     #[test]
     fn masked_write_merges() {
-        let mem = Rc::new(RefCell::new(HashMap::new()));
-        mem.borrow_mut().insert(0xB880_0200, 0xFFFF_00FF);
-        let mut t = MapTransport { mem: Rc::clone(&mem), fail_reads: false };
+        let mem = Arc::new(Mutex::new(HashMap::new()));
+        mem.lock().expect("lock").insert(0xB880_0200, 0xFFFF_00FF);
+        let mut t = MapTransport { mem: Arc::clone(&mem), fail_reads: false };
         let s = script(&[[0x132, 0x0000_0200, 0x0000_5A00, 0x0000_FF00]]);
         run_script(&mut t, &s).expect("script runs");
         // (cur & !mask) | (val & mask) = 0xFFFF00FF & !0xFF00 | 0x5A00
-        assert_eq!(mem.borrow()[&0xB880_0200], 0xFFFF_5AFF);
+        assert_eq!(mem.lock().expect("lock")[&0xB880_0200], 0xFFFF_5AFF);
     }
 
     #[test]
     fn write_poll_waits_for_readback() {
-        let mem = Rc::new(RefCell::new(HashMap::new()));
-        let mut t = MapTransport { mem: Rc::clone(&mem), fail_reads: false };
+        let mem = Arc::new(Mutex::new(HashMap::new()));
+        let mut t = MapTransport { mem: Arc::clone(&mem), fail_reads: false };
         let s = script(&[[0x232, 0x0000_0300, 7, 0]]);
         run_script(&mut t, &s).expect("poll completes once written");
-        assert_eq!(mem.borrow()[&0xB880_0300], 7);
+        assert_eq!(mem.lock().expect("lock")[&0xB880_0300], 7);
     }
 
     #[test]
     fn poll_bits_set_blocks_until_condition() {
-        let mem = Rc::new(RefCell::new(HashMap::new()));
-        mem.borrow_mut().insert(0xB880_0400, 0);
-        let mut t = MapTransport { mem: Rc::clone(&mem), fail_reads: false };
+        let mem = Arc::new(Mutex::new(HashMap::new()));
+        mem.lock().expect("lock").insert(0xB880_0400, 0);
+        let mut t = MapTransport { mem: Arc::clone(&mem), fail_reads: false };
         // Write 0b1010 then poll until (read & 0b1110) == 0b1010 — satisfied
         // immediately by the just-written value.
         let s = script(&[

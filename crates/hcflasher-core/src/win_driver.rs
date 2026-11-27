@@ -276,3 +276,8 @@ pub fn list_driver_devices() -> Vec<DeviceInfo> {
         })
         .collect()
 }
+
+// SAFETY: DriverTransport only holds a kernel HANDLE, which is valid
+// process-wide and usable from any thread (each Transfer uses the handle
+// sequentially).
+unsafe impl Send for DriverTransport {}

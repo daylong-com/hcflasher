@@ -87,7 +87,24 @@ export function App() {
   useEffect(() => {
     void refresh();
     let unlisten: UnlistenFn | null = null;
+    let unlistenHeld: UnlistenFn | null = null;
     let stop = false;
+    // 后台抢占到设备 → 立即刷新设备列表(不等 1s 轮询)
+    void listen<FlashEventPayload>("device://held", (e) => {
+      appendLog({
+        time: now(),
+        device: e.payload.device,
+        kind: "held",
+        message: e.payload.message,
+      });
+      void refresh();
+    }).then((fn) => {
+      if (stop) {
+        fn();
+      } else {
+        unlistenHeld = fn;
+      }
+    });
     void listen<FlashEventPayload>(EVENT_NAME, (e) => {
       const p = e.payload;
       appendLog({
@@ -128,6 +145,7 @@ export function App() {
     return () => {
       stop = true;
       unlisten?.();
+      unlistenHeld?.();
       clearInterval(reap);
       clearInterval(scan);
     };

@@ -43,7 +43,10 @@ pub enum TransportError {
 }
 
 /// Device memory access primitives.
-pub trait Transport {
+///
+/// Transport implementations are `Send` so a flashed device can be opened
+/// on one thread (device watcher) and used on another (flash job).
+pub trait Transport: Send {
     /// Read `buf.len()` bytes of device memory at `addr`.
     ///
     /// # Errors
