@@ -5,8 +5,12 @@ import { open } from "@tauri-apps/plugin-dialog";
 
 /** A dongle row as returned by the `list_devices` command. */
 export interface DeviceRow {
-  bus: number;
-  address: number;
+  /** Transport to use for reopening: `driver` or `libusb`. */
+  kind: "driver" | "libusb";
+  /** Reopen identity (symlink for driver devices, `bus:addr` otherwise). */
+  id: string;
+  /** Human-readable transport label. */
+  label: string;
   serial: string | null;
 }
 
@@ -28,7 +32,7 @@ interface FlashEventPayload {
   percent: number | null;
 }
 
-const deviceKey = (d: DeviceRow): string => `${d.bus}:${d.address}`;
+const deviceKey = (d: DeviceRow): string => d.id;
 
 const kindClass = (kind: string): string => {
   switch (kind) {
@@ -116,12 +120,18 @@ export function App() {
     const reap = setInterval(() => {
       void invoke("reap_jobs").catch(() => undefined);
     }, 2000);
+    // 自动扫描:每秒枚举一次,抓住 dongle 上电/复位时的短暂枚举窗口
+    // (复刻原版"点复位即识别"的体验),保持设备列表常新。
+    const scan = setInterval(() => {
+      void refresh();
+    }, 1000);
     return () => {
       stop = true;
       unlisten?.();
       clearInterval(reap);
+      clearInterval(scan);
     };
-  }, [appendLog]);
+  }, [appendLog, refresh]);
 
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
@@ -153,18 +163,18 @@ export function App() {
       if (!firmwarePath) {
         appendLog({
           time: now(),
-          device: deviceKey(d),
+          device: d.id,
           kind: "failed",
           message: "请先选择固件文件",
         });
         return;
       }
-      const key = deviceKey(d);
+      const key = d.id;
       setBusy((prev) => new Set(prev).add(key));
       setProgress((prev) => new Map(prev).set(key, 0));
       void invoke<string>("flash_device", {
-        bus: d.bus,
-        address: d.address,
+        kind: d.kind,
+        id: d.id,
         firmwarePath,
       }).catch((e) => {
         appendLog({
@@ -244,7 +254,7 @@ export function App() {
                   <div className="device-card" key={key}>
                     <div className="device-head">
                       <span className="device-id">#{key}</span>
-                      {d.serial && <span className="device-serial">{d.serial}</span>}
+                      <span className="device-serial">{d.label}</span>
                       <span className={`device-state ${isBusy ? "busy" : "idle"}`}>
                         {isBusy ? "烧写中" : "就绪"}
                       </span>

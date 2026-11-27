@@ -20,6 +20,8 @@
 //! Transport differences are isolated in [`transport`]; the flow in [`fota`]
 //! only talks through the [`transport::Transport`] trait, mirroring how
 //! HCProgrammer.exe shares one vtable-based flow across TransUSB/TransUART.
+//! On Windows, dongles bound to the vendor KMDF driver are reached through
+//! [`win_driver`] (the `+0x34 == 0` branch of the original's TransUSB).
 
 pub mod chip;
 pub mod crc32;
@@ -29,3 +31,6 @@ pub mod fota;
 pub mod protocol;
 pub mod transport;
 pub mod updater;
+
+#[cfg(windows)]
+pub mod win_driver;

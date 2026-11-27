@@ -13,13 +13,19 @@ use tauri::{AppHandle, Emitter, State};
 
 use hcflasher_core::firmware::FirmwareImage;
 use hcflasher_core::fota::{flash_fota, FlashEvent, FlashOptions};
-use hcflasher_core::transport::{list_flash_devices, DeviceInfo, UsbTransport};
+use hcflasher_core::transport::{
+    list_flash_devices, open_device, DeviceId, DeviceInfo, DeviceSource,
+};
 
 /// Serialized form of [`hcflasher_core::transport::DeviceInfo`] for the UI.
 #[derive(Serialize)]
 pub struct DeviceRow {
-    bus: u8,
-    address: u8,
+    /// Transport to use for reopening: `driver` or `libusb`.
+    kind: &'static str,
+    /// Reopen identity (symlink for driver devices, `bus:addr` otherwise).
+    id: String,
+    /// Human-readable device label.
+    label: String,
     serial: Option<String>,
 }
 
@@ -27,12 +33,35 @@ pub struct DeviceRow {
 #[tauri::command]
 pub fn list_devices() -> Result<Vec<DeviceRow>, String> {
     list_flash_devices()
-        .map(|devs| {
-            devs.into_iter()
-                .map(|DeviceInfo { bus, address, serial }| DeviceRow { bus, address, serial })
-                .collect()
-        })
+        .map(|devs| devs.into_iter().map(device_row).collect())
         .map_err(|e| e.to_string())
+}
+
+/// Map a discovered device onto its UI row + reopen identity.
+fn device_row(d: DeviceInfo) -> DeviceRow {
+    match d.source {
+        DeviceSource::Driver => {
+            let symlink = d.path.unwrap_or_default();
+            let label = "厂商驱动 (HiChip16xxUSB)".into();
+            DeviceRow { kind: "driver", id: symlink, label, serial: d.serial }
+        }
+        DeviceSource::LibUsb => DeviceRow {
+            kind: "libusb",
+            id: format!("{}:{}", d.bus, d.address),
+            label: "WinUSB/libusb".into(),
+            serial: d.serial,
+        },
+    }
+}
+
+/// Parse a libusb row id back into its bus/address pair.
+fn parse_usb_id(id: &str) -> Result<DeviceId, String> {
+    let (bus, address) = id
+        .split_once(':')
+        .ok_or_else(|| format!("设备标识格式错误: {id}"))?;
+    let bus: u8 = bus.parse().map_err(|_| format!("bus 无效: {bus}"))?;
+    let address: u8 = address.parse().map_err(|_| format!("address 无效: {address}"))?;
+    Ok(DeviceId::Usb { bus, address })
 }
 
 /// One flashing job, keyed by `bus:address`.
@@ -118,7 +147,8 @@ pub fn firmware_size(path: String) -> Result<u64, String> {
     Ok(meta.len())
 }
 
-/// Start flashing `firmware_path` on the dongle at `bus`/`address`.
+/// Start flashing `firmware_path` on the dongle identified by
+/// `kind` (`driver` | `libusb`) + `id` (as returned by `list_devices`).
 ///
 /// Runs on a background thread; progress arrives via `flash://event`
 /// window events. One job per dongle at a time.
@@ -126,11 +156,16 @@ pub fn firmware_size(path: String) -> Result<u64, String> {
 pub fn flash_device(
     app: AppHandle,
     state: State<'_, JobRegistry>,
-    bus: u8,
-    address: u8,
+    kind: String,
+    id: String,
     firmware_path: String,
 ) -> Result<String, String> {
-    let key = format!("{bus}:{address}");
+    let device_id: DeviceId = match kind.as_str() {
+        "driver" => DeviceId::DriverPath { symlink: id.clone() },
+        "libusb" => parse_usb_id(&id)?,
+        other => return Err(format!("未知设备类型: {other}")),
+    };
+    let key = id;
     {
         let handles = state.handles.lock().map_err(|_| "job registry poisoned")?;
         if handles.iter().any(|(k, _)| *k == key) {
@@ -144,7 +179,7 @@ pub fn flash_device(
     }
     let job_key = key.clone();
     let handle = std::thread::spawn(move || {
-        let mut transport = match UsbTransport::open_by_location(bus, address) {
+        let mut transport = match open_device(&device_id) {
             Ok(t) => t,
             Err(e) => {
                 let _ = app.emit(
@@ -166,7 +201,7 @@ pub fn flash_device(
             let _ = app2.emit("flash://event", FlashEventPayload::from_event(&job_key2, &e));
         };
         let options = FlashOptions::default();
-        let result = flash_fota(&mut transport, &mut image, &options, &mut on_event);
+        let result = flash_fota(transport.as_mut(), &mut image, &options, &mut on_event);
         if let Err(e) = result {
             let _ = app.emit(
                 "flash://event",

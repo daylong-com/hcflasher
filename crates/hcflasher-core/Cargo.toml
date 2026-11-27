@@ -12,3 +12,12 @@ thiserror.workspace = true
 # vendored = libusb 静态编进二进制(Windows 上不再需要 libusb-1.0.dll)
 rusb = { version = "0.9", features = ["vendored"] }
 serde.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_IO",
+] }

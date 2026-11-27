@@ -67,7 +67,7 @@ pub trait Transport {
 }
 
 /// Encode the 16-byte USB command header.
-fn header(magic: u32, addr: u32, len: u32) -> [u8; USB_CMD_HEADER_LEN] {
+pub(crate) fn header(magic: u32, addr: u32, len: u32) -> [u8; USB_CMD_HEADER_LEN] {
     let mut b = [0u8; USB_CMD_HEADER_LEN];
     b[0..4].copy_from_slice(&magic.to_le_bytes());
     b[4..8].copy_from_slice(&addr.to_le_bytes());
@@ -79,23 +79,53 @@ fn header(magic: u32, addr: u32, len: u32) -> [u8; USB_CMD_HEADER_LEN] {
 /// One attachable HCProgrammer dongle.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceInfo {
-    /// USB bus number.
+    /// USB bus number (libusb path only; 0 for driver-path devices).
     pub bus: u8,
-    /// Device address on the bus (changes on replug).
+    /// Device address on the bus (libusb path only; 0 for driver-path).
     pub address: u8,
     /// USB serial-number string, when the device exposes one.
     pub serial: Option<String>,
+    /// How the device is reached. `libusb` = bound to WinUSB (or unbound);
+    /// `driver` = bound to the vendor KMDF driver (`HiChip16xxUSB.sys`),
+    /// reached through its file interface.
+    pub source: DeviceSource,
+    /// Registry symlink for driver-path devices (reopen identity).
+    pub path: Option<String>,
 }
 
-/// Enumerate all attached dongles matching
-/// `VID 0x6871 / PID 0x1700` with bulk endpoints.
+/// Which transport a discovered device uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DeviceSource {
+    /// libusb/WinUSB path (bus+address identify the instance).
+    LibUsb,
+    /// Vendor KMDF driver file interface (registry symlink identifies it).
+    Driver,
+}
+
+/// Identity used to reopen a discovered device.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DeviceId {
+    /// libusb bus/address pair.
+    Usb { bus: u8, address: u8 },
+    /// Registry device-interface symlink (driver path).
+    DriverPath { symlink: String },
+}
+
+/// Enumerate every attached dongle across both transports.
+///
+/// Windows first walks the registry device classes for instances bound to
+/// the vendor KMDF driver (the identity the HiChip16xxUSB.inf installs for
+/// VID_1CBE&PID_0005), then adds libusb-visible dongles that are not
+/// already covered. Other platforms only enumerate via libusb.
 ///
 /// # Errors
 /// Only fails when libusb itself cannot enumerate (missing permissions,
 /// no backend); individual unusable devices are skipped silently.
 pub fn list_flash_devices() -> Result<Vec<DeviceInfo>, TransportError> {
-    let ctx = rusb::Context::new().map_err(|e| TransportError::Usb(e.to_string()))?;
     let mut out = Vec::new();
+    #[cfg(windows)]
+    out.extend(crate::win_driver::list_driver_devices());
+    let ctx = rusb::Context::new().map_err(|e| TransportError::Usb(e.to_string()))?;
     for device in ctx.devices().map_err(|e| TransportError::Usb(e.to_string()))?.iter() {
         let Ok(desc) = device.device_descriptor() else {
             continue;
@@ -136,9 +166,32 @@ pub fn list_flash_devices() -> Result<Vec<DeviceInfo>, TransportError> {
             bus: device.bus_number(),
             address: device.address(),
             serial,
+            source: DeviceSource::LibUsb,
+            path: None,
         });
     }
     Ok(out)
+}
+
+/// Reopen a discovered device and return the transport that reaches it.
+///
+/// Driver-path devices are preferred (the vendor KMDF driver is what the
+/// original installs); libusb only reaches dongles bound to WinUSB.
+///
+/// # Errors
+/// [`TransportError::Usb`] when neither transport can open the instance.
+pub fn open_device(id: &DeviceId) -> Result<Box<dyn Transport>, TransportError> {
+    match id {
+        #[cfg(windows)]
+        DeviceId::DriverPath { symlink } => {
+            Ok(Box::new(crate::win_driver::DriverTransport::open(symlink)?))
+        }
+        #[cfg(not(windows))]
+        DeviceId::DriverPath { .. } => Err(TransportError::Usb(
+            "vendor-driver devices are only supported on Windows".into(),
+        )),
+        DeviceId::Usb { bus, address } => Ok(Box::new(UsbTransport::open_by_location(*bus, *address)?)),
+    }
 }
 
 /// In-memory fake device: a flat little-endian u32 word map.
