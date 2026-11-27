@@ -99,6 +99,8 @@ pub enum FlashEvent {
     Finished { code: i32 },
     /// Firmware word-0 CRC recomputed before download.
     CrcFixed { old: u32, new: u32 },
+    /// Whole-FOTA DDR download progress (full mode).
+    FotaWriteProgress { written: u32, total: u32 },
 }
 
 /// Tunables for one flash run.
@@ -200,6 +202,26 @@ pub fn flash_fota(
     transport.write_mem(DDR_UPDATER_ADDR, updater)?;
     on_event(FlashEvent::UpdaterWritten { bytes: updater.len() });
     on_event(FlashEvent::FotaMode { full });
+
+    // 4b. Download FOTA (the original's vtable +0x20 / `FUN_0041b560`):
+    // when the device DDR holds the whole image, stream it to 0xA0400000.
+    // In header-only mode the updater pulls the payload through the
+    // mailbox during the wait phase instead.
+    if full {
+        const SLICE: usize = 0x40000; // 256 KiB per progress step
+        let total = firmware.size() as u32;
+        let image = firmware.as_bytes();
+        let mut off = 0usize;
+        while off < total as usize {
+            let end = (off + SLICE).min(total as usize);
+            transport.write_mem(DDR_FOTA_FULL + off as u32, &image[off..end])?;
+            off = end;
+            on_event(FlashEvent::FotaWriteProgress {
+                written: off as u32,
+                total,
+            });
+        }
+    }
 
     // 5. run the updater and wait for the alive handshake
     transport.exec(DDR_UPDATER_ADDR)?;

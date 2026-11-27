@@ -297,6 +297,17 @@ impl FlashEventPayload {
                 None,
                 LogLevel::Debug,
             ),
+            FlashEvent::FotaWriteProgress { written, total } => {
+                let (written, total) = (*written, *total);
+                let percent = if total == 0 { 0 } else { (written * 100 / total).min(99) };
+                Self::new(
+                    device,
+                    "fotawrite",
+                    format!("整包 FOTA 直写 DDR: {written:#010x}/{total:#010x} 字节"),
+                    Some(percent as u8),
+                    LogLevel::Info,
+                )
+            }
             FlashEvent::Finished { code } => {
                 if *code == 0 {
                     Self::new(device, "finished", String::from("FINISH = 0 · 写复位 GPIO · 烧写成功 ✓"), Some(100), LogLevel::Ok)

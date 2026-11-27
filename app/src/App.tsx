@@ -35,16 +35,15 @@ interface FirmwareInfo {
   mtime_unix: number | null;
 }
 
-/** 从厂商驱动 symlink 提取简短设备名(实例号 + VID/PID)。 */
+/** 从厂商驱动 symlink 提取简短设备名(烧录器 #实例尾号)。 */
 const shortDeviceName = (id: string, kind: string): string => {
   if (kind !== "driver") {
     return id;
   }
-  const m = id.match(/vid_([0-9a-f]{4})&pid_([0-9a-f]{4})#([\w&]+)#/i);
-  const inst = m ? m[3] : "?";
-  const vid = m ? m[1].toUpperCase() : "";
-  const pid = m ? m[2].toUpperCase() : "";
-  return `HC 烧录器 VID_${vid}&PID_${pid} · 实例 ${inst}`;
+  const m = id.match(/#([\w&]+)#/i);
+  const inst = m ? m[1] : "";
+  const tail = inst.split("&").pop() ?? "?";
+  return `烧录器 #${tail}`;
 };
 
 /** Payload shape of the backend `flash://event` / `device://held` events. */
