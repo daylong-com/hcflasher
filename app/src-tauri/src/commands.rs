@@ -157,24 +157,34 @@ pub fn spawn_watcher(app: AppHandle) {
             }
             match hcflasher_core::win_driver::DriverTransport::open(&symlink) {
                 Ok(mut t) => {
-                    // 与原版一致:会话建立即写 0xA5 锁存目标于烧录模式。
-                    // 锁存失败(设备刚离开)不保留句柄,下一轮重试。
-                    if let Err(e) =
-                        t.write_mem(hcflasher_core::protocol::REG_GPIO_RESET, &[0xA5])
-                    {
-                        if failed.insert(symlink.clone()) {
-                            let _ = app.emit(
-                                "flash://event",
-                                FlashEventPayload::new(
-                                    &symlink,
-                                    "hold-failed",
-                                    format!("0xA5 锁存失败(设备可能已离开,持续重试): {e}"),
-                                    None,
-                                    LogLevel::Warn,
-                                ),
-                            );
+                    // 与原版一致:会话建立即写 0xA5 并做 0x5A 读回握手;
+                    // 失败(设备刚离开/不在烧录模式)不保留句柄。
+                    let latch_ok = (|| {
+                        t.write_mem(hcflasher_core::protocol::REG_GPIO_RESET, &[0xA5])?;
+                        let mut echo = [0u8; 1];
+                        t.read_mem(hcflasher_core::protocol::REG_GPIO_RESET, &mut echo)?;
+                        if echo[0] != 0x5A {
+                            return Err(format!("读回 0x{:02X} ≠ 0x5A", echo[0]));
                         }
-                        continue;
+                        Ok(())
+                    })();
+                    match latch_ok {
+                        Err(e) => {
+                            if failed.insert(symlink.clone()) {
+                                let _ = app.emit(
+                                    "flash://event",
+                                    FlashEventPayload::new(
+                                        &symlink,
+                                        "hold-failed",
+                                        format!("0xA5/0x5A 握手失败(设备可能已离开,持续重试): {e}"),
+                                        None,
+                                        LogLevel::Warn,
+                                    ),
+                                );
+                            }
+                            continue;
+                        }
+                        Ok(()) => {}
                     }
                     held.insert(symlink.clone(), Box::new(t));
                     let _ = app.emit(
@@ -182,7 +192,7 @@ pub fn spawn_watcher(app: AppHandle) {
                         FlashEventPayload::new(
                             &symlink,
                             "held",
-                            String::from("发现厂商驱动设备,CreateFile 成功,0xA5 锁存 ✓,句柄已持有"),
+                            String::from("发现厂商驱动设备,0xA5/0x5A 握手 ✓,句柄已持有"),
                             None,
                             LogLevel::Ok,
                         ),
@@ -262,6 +272,13 @@ impl FlashEventPayload {
                 format!("读芯片 ID @ 0xB8800000 → {id:#010x} → {family}"),
                 None,
                 LogLevel::Info,
+            ),
+            FlashEvent::SessionHandshakeFailed { echo } => Self::new(
+                device,
+                "latch",
+                format!("0x5A 读回握手失败(实得 0x{echo:02X})· 目标不在烧录模式"),
+                None,
+                LogLevel::Err,
             ),
             FlashEvent::SessionLatched => Self::new(
                 device,

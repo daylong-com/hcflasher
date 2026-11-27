@@ -101,6 +101,8 @@ pub enum FlashEvent {
     CrcFixed { old: u32, new: u32 },
     /// Whole-FOTA DDR download progress (full mode).
     FotaWriteProgress { written: u32, total: u32 },
+    /// 0xA5 written but the 0x5A read-back mismatched.
+    SessionHandshakeFailed { echo: u8 },
     /// 0xA5 latch written to the session GPIO register.
     SessionLatched,
     /// Sampled read-back verification of the DDR download.
@@ -163,6 +165,19 @@ pub fn flash_fota(
     // 应用固件,EXEC 无效。watcher 捕获时已写过的会话不重复写。
     if !options.session_already_latched {
         transport.write_mem(REG_GPIO_RESET, &[0xA5])?;
+    }
+    // 'Z' 读回握手(原版 0x4204C1/0x4204F6):写 0xA5 后读回 1 字节必须为
+    // 0x5A —— 这是目标确实处于烧录模式的唯一证据。不等时原版不置就绪。
+    {
+        let mut echo = [0u8; 1];
+        transport.read_mem(REG_GPIO_RESET, &mut echo)?;
+        if echo[0] != 0x5A {
+            on_event(FlashEvent::SessionHandshakeFailed { echo: echo[0] });
+            return Err(FlashError::Firmware(format!(
+                "目标不在烧录模式: 0xB8818A02 读回 0x{:02X}(期望 0x5A)。                 请确认已按复位且目标进入 bootloader",
+                echo[0]
+            )));
+        }
         on_event(FlashEvent::SessionLatched);
     }
 
@@ -210,10 +225,13 @@ pub fn flash_fota(
         transport.write_mem(DDR_FOTA_HEADER, firmware.header()?)?;
     }
     transport.write_mem(DDR_BOOT_FLAG, &0u32.to_le_bytes())?;
-    // NOTE: 固件内嵌 updater 分区(0x805A8)疑似压缩/需转换格式(首字节
-    // 80 03 02 92,非裸 MIPS 加载镜像),EXEC 后目标无动作。先用 ELF 验证
-    // 过的内置裸镜像;内嵌格式的解包逆向完成后再切回。
-    let updater = builtin_updater(chip);
+    // 原版默认源 = 固件内嵌 updater(解析器提取,无日志路径;+0x2C2C)。
+    // 无内嵌分区时回退内置镜像。
+    let updater_owned = firmware.embedded_updater();
+    let updater: &[u8] = match &updater_owned {
+        Some(v) => v,
+        None => builtin_updater(chip),
+    };
     transport.write_mem(DDR_UPDATER_ADDR, updater)?;
     on_event(FlashEvent::UpdaterWritten { bytes: updater.len() });
     on_event(FlashEvent::FotaMode { full });
@@ -410,11 +428,33 @@ fn serve_chunk(
 mod tests {
     use super::{flash_fota, FlashError, FlashEvent, FlashOptions};
     use crate::protocol::{
-        MailboxData, MAILBOX_ALIVE_MAGIC, MAILBOX_CTRL, MAILBOX_DATA, REG_CHIP_ID,
+        MailboxData, MAILBOX_ALIVE_MAGIC, MAILBOX_CTRL, MAILBOX_DATA, REG_CHIP_ID, REG_GPIO_RESET,
     };
     use crate::transport::{MockTransport, Transport, TransportError};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+
+    /// 模拟设备侧锁存回显:读 0xB8818A02 返回 0x5A(真机的 ROM 逻辑)。
+    struct LatchEcho<T: Transport>(T);
+
+    impl<T: Transport> Transport for LatchEcho<T> {
+        fn read_mem(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), TransportError> {
+            if addr == REG_GPIO_RESET && !buf.is_empty() {
+                buf[0] = 0x5A;
+                if buf.len() > 1 {
+                    self.0.read_mem(addr, &mut buf[1..])?;
+                }
+                return Ok(());
+            }
+            self.0.read_mem(addr, buf)
+        }
+        fn write_mem(&mut self, addr: u32, data: &[u8]) -> Result<(), TransportError> {
+            self.0.write_mem(addr, data)
+        }
+        fn exec(&mut self, entry: u32) -> Result<(), TransportError> {
+            self.0.exec(entry)
+        }
+    }
 
     /// Minimal firmware: header + `ddrinfo` script (one DDR-size write) +
     /// payload.
@@ -527,7 +567,7 @@ mod tests {
             nbytes: fw.len() as u32,
             crc: 0,
         };
-        let mut dev = ScriptedDevice::new(vec![chunk_req]);
+        let dev = ScriptedDevice::new(vec![chunk_req]);
         dev.set_alive();
         dev.queue_ctrl(&[(2, 100), (2, 0)]); // progress=100 → finish(code=0)
 
@@ -542,7 +582,7 @@ mod tests {
         let mut on_event = move |e: FlashEvent| {
             events2.lock().expect("lock").push(e);
         };
-        flash_fota(&mut dev, &mut image, &FlashOptions::default(), &mut on_event)
+        flash_fota(&mut LatchEcho(dev), &mut image, &FlashOptions::default(), &mut on_event)
             .expect("flash succeeds");
 
         let served = served.lock().expect("lock").clone();
@@ -577,14 +617,14 @@ mod tests {
             nbytes: 0x1000,
             crc: 0,
         };
-        let mut dev = ScriptedDevice::new(vec![chunk_req]);
+        let dev = ScriptedDevice::new(vec![chunk_req]);
         dev.set_alive();
         // progress=100 triggers the finish command, whose scripted reply is
         // the device-side "upgrade" failure code.
         dev.queue_ctrl(&[(2, 100), (2, -0x11i32 as u32)]);
 
         let mut image = crate::firmware::FirmwareImage::new(fw);
-        let err = flash_fota(&mut dev, &mut image, &FlashOptions::default(), &mut |_e: FlashEvent| {})
+        let err = flash_fota(&mut LatchEcho(dev), &mut image, &FlashOptions::default(), &mut |_e: FlashEvent| {})
             .expect_err("device failure must surface");
         assert!(matches!(err, FlashError::DeviceResult("upgrade", -0x11)), "{err:?}");
     }
@@ -592,33 +632,33 @@ mod tests {
     #[test]
     fn alive_timeout_aborts() {
         // No alive magic seeded: the handshake poll must time out.
-        let mut dev = ScriptedDevice::new(Vec::new());
+        let dev = ScriptedDevice::new(Vec::new());
         let mut image = crate::firmware::FirmwareImage::new(firmware());
         let opts = FlashOptions {
             alive_timeout: std::time::Duration::from_millis(80),
             ..FlashOptions::default()
         };
-        let err = flash_fota(&mut dev, &mut image, &opts, &mut |_e: FlashEvent| {})
+        let err = flash_fota(&mut LatchEcho(dev), &mut image, &opts, &mut |_e: FlashEvent| {})
             .expect_err("must time out");
         assert!(matches!(err, FlashError::AliveTimeout), "{err:?}");
     }
 
     #[test]
     fn unknown_chip_rejected() {
-        let mut t = MockTransport::new();
+        let t = MockTransport::new();
         t.seed_word(REG_CHIP_ID, 0x1234_5678);
         let mut image = crate::firmware::FirmwareImage::new(firmware());
-        let err = flash_fota(&mut t, &mut image, &FlashOptions::default(), &mut |_e: FlashEvent| {})
+        let err = flash_fota(&mut LatchEcho(t), &mut image, &FlashOptions::default(), &mut |_e: FlashEvent| {})
             .expect_err("must fail");
         assert!(matches!(err, FlashError::UnknownChipId(0x1234_5678)));
     }
 
     #[test]
     fn missing_ddrinfo_rejected() {
-        let mut t = MockTransport::new();
-        t.seed_word(REG_CHIP_ID, 0x1600_0001);
+        let t = LatchEcho(MockTransport::new());
+        t.0.seed_word(REG_CHIP_ID, 0x1600_0001);
         let mut image = crate::firmware::FirmwareImage::new(vec![0u8; 0x100]);
-        let err = flash_fota(&mut t, &mut image, &FlashOptions::default(), &mut |_e: FlashEvent| {})
+        let err = flash_fota(&mut LatchEcho(t), &mut image, &FlashOptions::default(), &mut |_e: FlashEvent| {})
             .expect_err("must fail");
         assert!(matches!(err, FlashError::Firmware(_)), "{err:?}");
     }
@@ -635,7 +675,7 @@ mod tests {
             nbytes: 0x1000,
             crc: 0,
         };
-        let mut dev = ScriptedDevice::new(vec![chunk_req]);
+        let dev = ScriptedDevice::new(vec![chunk_req]);
         dev.set_alive();
         dev.queue_ctrl(&[(2, 100), (2, 0)]);
         let mut image = crate::firmware::FirmwareImage::new(fw);
@@ -644,7 +684,7 @@ mod tests {
         let mut on_event = move |e: FlashEvent| {
             events2.lock().expect("lock").push(e);
         };
-        flash_fota(&mut dev, &mut image, &FlashOptions::default(), &mut on_event)
+        flash_fota(&mut LatchEcho(dev), &mut image, &FlashOptions::default(), &mut on_event)
             .expect("flash succeeds");
         let events = events.lock().expect("lock").clone();
         assert!(events
