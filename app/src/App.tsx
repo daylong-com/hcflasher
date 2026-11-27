@@ -330,6 +330,20 @@ export function App() {
           <button className="btn small" onClick={() => void refresh()}>
             刷新设备
           </button>
+          <button
+            className="btn small"
+            onClick={() => {
+              void invoke("run_diag").catch(() => undefined);
+              appendLog({
+                time: now(),
+                source: "diag",
+                level: "info",
+                message: "开始注册表诊断…",
+              });
+            }}
+          >
+            诊断
+          </button>
         </div>
       </header>
 

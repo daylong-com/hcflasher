@@ -281,3 +281,113 @@ pub fn list_driver_devices() -> Vec<DeviceInfo> {
 // process-wide and usable from any thread (each Transfer uses the handle
 // sequentially).
 unsafe impl Send for DriverTransport {}
+
+/// One diagnostic line for the 诊断 report.
+#[derive(Debug, Clone)]
+pub struct DiagLine {
+    /// "info" | "warn" | "dbg".
+    pub level: &'static str,
+    pub message: String,
+}
+
+/// Read the bound function-driver service for one Enum\USB instance key.
+fn enum_instance_service(instance_path: &str) -> Option<String> {
+    let key_w = wide(instance_path);
+    let mut key = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(key_w.as_ptr()), Some(0), KEY_READ, &mut key) }
+        .is_err()
+    {
+        return None;
+    }
+    let name_w = wide("Service");
+    let mut buf = [0u16; 256];
+    let mut len = (buf.len() * 2) as u32;
+    let mut value_type = REG_VALUE_TYPE::default();
+    let got = unsafe {
+        RegQueryValueExW(
+            key,
+            PCWSTR(name_w.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut len),
+        )
+    };
+    unsafe { let _ = RegCloseKey(key); }
+    if got.is_err() {
+        return None;
+    }
+    Some(from_wide(&buf))
+}
+
+/// Collect decisive registry facts for diagnosing "device visible but
+/// cannot open":
+///
+/// 1. `Enum\USB\<vidpid>\<instance>` — which function driver (Service) the
+///    PnP manager bound, per dongle identity.
+/// 2. `DeviceClasses` — whether any device-interface symlink exists for
+///    the dongle (what `DriverTransport` opens).
+pub fn diag_lines() -> Vec<DiagLine> {
+    let mut out = Vec::new();
+    for (vid, pid) in USB_IDS {
+        let vidpid = format!("VID_{vid:04X}&PID_{pid:04X}");
+        let enum_path = format!("SYSTEM\\CurrentControlSet\\Enum\\USB\\{vidpid}");
+        let key_w = wide(&enum_path);
+        let mut key = HKEY::default();
+        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(key_w.as_ptr()), Some(0), KEY_READ, &mut key) }
+            .is_err()
+        {
+            out.push(DiagLine {
+                level: "warn",
+                message: format!("Enum\\USB\\{vidpid}: 无实例(设备未插入过或驱动未安装)"),
+            });
+            continue;
+        }
+        let mut inst = 0u32;
+        loop {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            if unsafe { RegEnumKeyExW(key, inst, Some(PWSTR(buf.as_mut_ptr())), &mut len, None, None, None, None) }
+                .is_err()
+            {
+                break;
+            }
+            inst += 1;
+            let instance = from_wide(&buf);
+            let service = enum_instance_service(&format!("{enum_path}\\{instance}"))
+                .unwrap_or_else(|| "<无 Service 值>".into());
+            out.push(DiagLine {
+                level: "info",
+                message: format!("Enum\\USB\\{vidpid}\\{instance} → 绑定驱动 Service = {service}"),
+            });
+        }
+        unsafe { let _ = RegCloseKey(key); }
+        if inst == 0 {
+            out.push(DiagLine {
+                level: "warn",
+                message: format!("Enum\\USB\\{vidpid}: 实例键存在但枚举不到子键"),
+            });
+        }
+    }
+    let matches = scan_registry();
+    out.push(DiagLine {
+        level: if matches.is_empty() { "warn" } else { "info" },
+        message: format!("DeviceClasses 接口扫描: 命中 {} 条", matches.len()),
+    });
+    for m in &matches {
+        out.push(DiagLine {
+            level: "dbg",
+            message: format!("symlink: {}", m.symlink),
+        });
+    }
+    if matches.is_empty() {
+        out.push(DiagLine {
+            level: "warn",
+            message: String::from(
+                "DeviceClasses 无命中 → DriverTransport 没有可打开的接口;\
+                 若上面 Service 显示的不是 WinUSB,libusb 也无法打开,这就是打开失败的原因",
+            ),
+        });
+    }
+    out
+}

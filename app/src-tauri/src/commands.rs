@@ -83,22 +83,34 @@ pub struct JobRegistry {
 /// momentarily absent) are retried silently on every tick.
 #[cfg(windows)]
 pub fn spawn_watcher(app: AppHandle) {
+    use std::collections::HashSet;
     use std::time::Duration;
     // AppHandle::state() 需要 Manager trait;此函数仅在 Windows 编译,
     // 导入放在函数内以免 Linux 构建出现未用导入。
     use tauri::Manager;
+    // 启动即输出注册表诊断(说明为什么有/没有厂商驱动接口)
+    for line in hcflasher_core::win_driver::diag_lines() {
+        let _ = app.emit(
+            "flash://event",
+            FlashEventPayload::new("watcher", "diag", line.message, None, match line.level {
+                "warn" => LogLevel::Warn,
+                "dbg" => LogLevel::Debug,
+                _ => LogLevel::Info,
+            }),
+        );
+    }
+    let mut failed: HashSet<String> = HashSet::new();
     std::thread::spawn(move || loop {
-        if let Ok(devices) = list_flash_devices() {
+        // 快路径:只扫注册表(不走 rusb,保证 250ms 节奏)
+        for d in hcflasher_core::win_driver::list_driver_devices() {
+            let Some(symlink) = d.path else { continue };
             let state: State<'_, JobRegistry> = app.state();
             let mut held = state.held.lock().expect("held lock");
-            for d in devices {
-                let DeviceInfo { source: DeviceSource::Driver, path: Some(symlink), .. } = d else {
-                    continue;
-                };
-                if held.contains_key(&symlink) {
-                    continue;
-                }
-                if let Ok(t) = hcflasher_core::win_driver::DriverTransport::open(&symlink) {
+            if held.contains_key(&symlink) {
+                continue;
+            }
+            match hcflasher_core::win_driver::DriverTransport::open(&symlink) {
+                Ok(t) => {
                     held.insert(symlink.clone(), Box::new(t));
                     let _ = app.emit(
                         "device://held",
@@ -110,6 +122,21 @@ pub fn spawn_watcher(app: AppHandle) {
                             LogLevel::Ok,
                         ),
                     );
+                }
+                Err(e) => {
+                    // 每实例只警告一次,之后静默重试
+                    if failed.insert(symlink.clone()) {
+                        let _ = app.emit(
+                            "flash://event",
+                            FlashEventPayload::new(
+                                &symlink,
+                                "hold-failed",
+                                format!("接口实例打开失败(持续重试中): {e}"),
+                                None,
+                                LogLevel::Warn,
+                            ),
+                        );
+                    }
                 }
             }
         }
@@ -282,6 +309,30 @@ pub struct FirmwareInfo {
     mtime_unix: Option<u64>,
 }
 
+/// Run the registry diagnostic report and emit it as log lines.
+#[tauri::command]
+pub fn run_diag(app: AppHandle) {
+    #[cfg(windows)]
+    for line in hcflasher_core::win_driver::diag_lines() {
+        let _ = app.emit(
+            "flash://event",
+            FlashEventPayload::new(
+                "diag",
+                "diag",
+                line.message,
+                None,
+                match line.level {
+                    "warn" => LogLevel::Warn,
+                    "dbg" => LogLevel::Debug,
+                    _ => LogLevel::Info,
+                },
+            ),
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = app;
+}
+
 /// Persist an exported log file chosen through the save dialog.
 #[tauri::command]
 pub fn export_log(path: String, content: String) -> Result<String, String> {
@@ -404,6 +455,7 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         firmware_size,
         firmware_info,
         export_log,
+        run_diag,
         flash_device,
         reap_jobs,
     ])
