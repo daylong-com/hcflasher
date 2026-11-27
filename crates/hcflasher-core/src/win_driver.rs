@@ -15,8 +15,13 @@
 //! key's default value is the symbolic link `CreateFile` opens. Doing this
 //! at runtime avoids hard-coding the driver's interface GUID.
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE};
+use windows::core::{GUID, PCWSTR};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SETUP_DI_GET_CLASS_DEVS_FLAGS,
+};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, OPEN_EXISTING,
 };
@@ -50,6 +55,86 @@ fn from_wide(buf: &[u16]) -> String {
 struct RegistryInstance {
     /// The symlink `CreateFile` opens (default value of the instance key).
     symlink: String,
+}
+
+/// `GUID_DEVINTERFACE_USB_DEVICE` — the raw device interface the USB stack
+/// registers for every present USB device. The original enumerates exactly
+/// this (`SetupDiGetClassDevsW(&DAT_0042eccc, 0x12)` in `FUN_0041fbf0`).
+const GUID_DEVINTERFACE_USB_DEVICE: GUID =
+    GUID::from_u128(0xA5DC_BF10_6530_11D2_901F_00C0_4FB9_51ED);
+
+/// Enumerate present dongles through SetupDi on the raw USB device
+/// interface — byte-for-byte the original's discovery path
+/// (`FUN_0041fbf0`), independent of which function driver is bound and of
+/// whether the vendor driver registers any interface of its own.
+fn setupdi_scan() -> Vec<String> {
+    let mut out = Vec::new();
+    let set = match unsafe {
+        SetupDiGetClassDevsW(
+            Some(&GUID_DEVINTERFACE_USB_DEVICE),
+            None,
+            None,
+            SETUP_DI_GET_CLASS_DEVS_FLAGS(DIGCF_PRESENT.0 | DIGCF_DEVICEINTERFACE.0),
+        )
+    } {
+        Ok(h) => h,
+        Err(_) => return out,
+    };
+    let mut index = 0u32;
+    loop {
+        let mut did = SP_DEVICE_INTERFACE_DATA::default();
+        did.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+        if unsafe {
+            SetupDiEnumDeviceInterfaces(set, None, &GUID_DEVINTERFACE_USB_DEVICE, index, &mut did)
+        }
+        .is_err()
+        {
+            break;
+        }
+        index += 1;
+        // First call with a null buffer yields the required size.
+        let mut needed = 0u32;
+        let _ = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(set, &did, None, 0, Some(&mut needed), None)
+        };
+        if needed == 0 {
+            continue;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
+        // cbSize must be the struct size including padding (8 on x64, 6 on
+        // x86) per the SetupDi contract.
+        unsafe {
+            (*detail).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        }
+        if unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                set,
+                &did,
+                Some(detail),
+                needed,
+                None,
+                None,
+            )
+        }
+        .is_err()
+        {
+            continue;
+        }
+        // DevicePath starts right after the 4-byte cbSize field.
+        let path_words =
+            unsafe { std::slice::from_raw_parts(buf.as_ptr().add(4) as *const u16, (needed as usize - 4) / 2) };
+        let path = from_wide(path_words);
+        let lower = path.to_lowercase();
+        if !USB_IDS
+            .iter()
+            .any(|(v, p)| lower.contains(&format!("vid_{v:04x}&pid_{p:04x}")))
+        {
+            continue;
+        }
+        out.push(path);
+    }
+    out
 }
 
 /// Enumerate device-interface instances bound to the vendor driver.
@@ -265,14 +350,27 @@ impl Transport for DriverTransport {
 /// Never fails; registry/IO problems silently yield an empty list so the
 /// libusb path can still contribute devices.
 pub fn list_driver_devices() -> Vec<DeviceInfo> {
-    scan_registry()
-        .into_iter()
-        .map(|i| DeviceInfo {
+    let mut seen = std::collections::HashSet::new();
+    let mut paths = setupdi_scan();
+    for i in scan_registry() {
+        if seen.insert(i.symlink.clone()) {
+            paths.push(i.symlink);
+        }
+    }
+    // SetupDi 路径本身已含实例名,直接去重
+    let mut uniq = Vec::new();
+    for p in paths {
+        if seen.insert(p.clone()) {
+            uniq.push(p);
+        }
+    }
+    uniq.into_iter()
+        .map(|symlink| DeviceInfo {
             bus: 0,
             address: 0,
             serial: None,
             source: crate::transport::DeviceSource::Driver,
-            path: Some(i.symlink),
+            path: Some(symlink),
         })
         .collect()
 }
