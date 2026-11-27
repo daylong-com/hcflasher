@@ -1,0 +1,13 @@
+[package]
+name = "hcflasher-core"
+description = "HiChip HC15xx/HC16xx FOTA flashing protocol recovered from HCProgrammer.exe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+rusb.workspace = true
+serde.workspace = true

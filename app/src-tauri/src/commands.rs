@@ -1,0 +1,212 @@
+//! Everything the UI can ask for.
+//!
+//! Device work goes through [`hcflasher_core`]; flashing runs on a worker
+//! thread per dongle and reports progress through the `flash://event`
+//! window event.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::thread::JoinHandle;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, State};
+
+use hcflasher_core::firmware::FirmwareImage;
+use hcflasher_core::fota::{flash_fota, FlashEvent, FlashOptions};
+use hcflasher_core::transport::{list_flash_devices, DeviceInfo, UsbTransport};
+
+/// Serialized form of [`hcflasher_core::transport::DeviceInfo`] for the UI.
+#[derive(Serialize)]
+pub struct DeviceRow {
+    bus: u8,
+    address: u8,
+    serial: Option<String>,
+}
+
+/// Enumerate attachable HCProgrammer dongles.
+#[tauri::command]
+pub fn list_devices() -> Result<Vec<DeviceRow>, String> {
+    list_flash_devices()
+        .map(|devs| {
+            devs.into_iter()
+                .map(|DeviceInfo { bus, address, serial }| DeviceRow { bus, address, serial })
+                .collect()
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// One flashing job, keyed by `bus:address`.
+pub struct JobRegistry {
+    handles: Mutex<Vec<(String, JoinHandle<()>)>>,
+}
+
+/// Event payload pushed to the window (`flash://event`).
+#[derive(Serialize, Clone)]
+pub struct FlashEventPayload {
+    /// `bus:address` of the dongle the event belongs to.
+    pub device: String,
+    /// Event kind, e.g. `chip`, `progress`, `chunk`, `finished`, `failed`.
+    pub kind: String,
+    /// Human-readable message.
+    pub message: String,
+    /// Progress percentage when present (0-100).
+    pub percent: Option<u8>,
+}
+
+impl FlashEventPayload {
+    fn from_event(device: &str, event: &FlashEvent) -> Self {
+        let (kind, message, percent) = match event {
+            FlashEvent::ChipId { id, family } => {
+                (String::from("chip"), format!("芯片识别 {family} (ID {id:#010x})"), None)
+            }
+            FlashEvent::DdrInit { ddr_size } => (
+                String::from("ddr"),
+                format!("DDR init 完成 (设备 DDR {ddr_size:#x} 字节)"),
+                None,
+            ),
+            FlashEvent::UpdaterWritten { bytes } => (
+                String::from("updater"),
+                format!("Updater 已写入 DDR ({bytes} 字节)"),
+                None,
+            ),
+            FlashEvent::FotaMode { full } => (
+                String::from("mode"),
+                if *full {
+                    String::from("整包 FOTA 直写 DDR 模式")
+                } else {
+                    String::from("仅预写 FOTA 头, 由设备端 updater 拉流")
+                },
+                None,
+            ),
+            FlashEvent::UpdaterAlive => {
+                (String::from("alive"), String::from("设备端 updater 已就绪"), None)
+            }
+            FlashEvent::Progress { percent } => (
+                String::from("progress"),
+                format!("进度 {percent}%"),
+                Some(*percent),
+            ),
+            FlashEvent::ChunkServed { offset, bytes } => (
+                String::from("chunk"),
+                format!("已传输 {offset:#010x} 起 {bytes} 字节"),
+                None,
+            ),
+            FlashEvent::Finished { code } => {
+                if *code == 0 {
+                    (String::from("finished"), String::from("升级成功"), Some(100))
+                } else {
+                    (String::from("finished"), format!("设备返回错误码 {code:#x}"), None)
+                }
+            }
+        };
+        Self {
+            device: device.to_string(),
+            kind,
+            message,
+            percent,
+        }
+    }
+}
+
+/// File size in bytes, for the firmware card preview.
+#[tauri::command]
+pub fn firmware_size(path: String) -> Result<u64, String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("读取文件失败: {e}"))?;
+    if !meta.is_file() {
+        return Err("不是常规文件".into());
+    }
+    Ok(meta.len())
+}
+
+/// Start flashing `firmware_path` on the dongle at `bus`/`address`.
+///
+/// Runs on a background thread; progress arrives via `flash://event`
+/// window events. One job per dongle at a time.
+#[tauri::command]
+pub fn flash_device(
+    app: AppHandle,
+    state: State<'_, JobRegistry>,
+    bus: u8,
+    address: u8,
+    firmware_path: String,
+) -> Result<String, String> {
+    let key = format!("{bus}:{address}");
+    {
+        let handles = state.handles.lock().map_err(|_| "job registry poisoned")?;
+        if handles.iter().any(|(k, _)| *k == key) {
+            return Err(format!("设备 {key} 正在烧写中"));
+        }
+    }
+    let path = PathBuf::from(&firmware_path);
+    let data = std::fs::read(&path).map_err(|e| format!("读取固件失败: {e}"))?;
+    if data.len() < 0x40 {
+        return Err("固件文件太小(不足 0x40 字节头)".into());
+    }
+    let job_key = key.clone();
+    let handle = std::thread::spawn(move || {
+        let mut transport = match UsbTransport::open_by_location(bus, address) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = app.emit(
+                    "flash://event",
+                    FlashEventPayload {
+                        device: job_key.clone(),
+                        kind: "failed".into(),
+                        message: format!("打开设备失败: {e}"),
+                        percent: None,
+                    },
+                );
+                return;
+            }
+        };
+        let mut image = FirmwareImage::new(data);
+        let app2 = app.clone();
+        let job_key2 = job_key.clone();
+        let mut on_event = move |e: FlashEvent| {
+            let _ = app2.emit("flash://event", FlashEventPayload::from_event(&job_key2, &e));
+        };
+        let options = FlashOptions::default();
+        let result = flash_fota(&mut transport, &mut image, &options, &mut on_event);
+        if let Err(e) = result {
+            let _ = app.emit(
+                "flash://event",
+                FlashEventPayload {
+                    device: job_key,
+                    kind: "failed".into(),
+                    message: format!("烧写失败: {e}"),
+                    percent: None,
+                },
+            );
+        }
+    });
+    state
+        .handles
+        .lock()
+        .map_err(|_| "job registry poisoned")?
+        .push((key.clone(), handle));
+    Ok(key)
+}
+
+/// Reap finished worker threads (called opportunistically from the UI).
+#[tauri::command]
+pub fn reap_jobs(state: State<'_, JobRegistry>) -> usize {
+    let Ok(mut handles) = state.handles.lock() else {
+        return 0;
+    };
+    let before = handles.len();
+    handles.retain(|(_, h)| !h.is_finished());
+    before - handles.len()
+}
+
+/// Register the Tauri commands and job registry.
+pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    builder.manage(JobRegistry {
+        handles: Mutex::new(Vec::new()),
+    })
+    .invoke_handler(tauri::generate_handler![
+        list_devices,
+        firmware_size,
+        flash_device,
+        reap_jobs,
+    ])
+}

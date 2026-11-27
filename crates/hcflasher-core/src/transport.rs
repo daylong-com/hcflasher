@@ -1,0 +1,449 @@
+//! Device memory access transports.
+//!
+//! The flashing flow only needs three primitives — [`Transport::read_mem`],
+//! [`Transport::write_mem`] and [`Transport::exec`] — mirroring the vtable
+//! slots (+0x30 read, +0x34 write, +0x64 start) HCProgrammer's flow calls
+//! on its transport object. [`UsbTransport`] implements them over the
+//! HCProgrammer USB bulk protocol (VID 0x6871 / PID 0x1700); [`MockTransport`]
+//! is an in-memory fake used across the test suite.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use rusb::UsbContext;
+
+use crate::protocol::{
+    CMD_EXEC_MAGIC, CMD_READ_MAGIC, CMD_WRITE_MAGIC, USB_CMD_HEADER_LEN, USB_READ_CHUNK,
+    USB_WRITE_CHUNK,
+};
+
+/// USB vendor/product IDs HCProgrammer matches during enumeration
+/// (`USB\VID_6871&PID_1700`, checked in `FUN_0041fbf0`).
+pub const USB_VID: u16 = 0x6871;
+pub const USB_PID: u16 = 0x1700;
+
+/// Errors from transports and device operations.
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    /// No matching USB device was found or it disappeared mid-transfer.
+    #[error("usb device error: {0}")]
+    Usb(String),
+    /// A memory operation was refused or malformed.
+    #[error("protocol error: {0}")]
+    Protocol(String),
+}
+
+/// Device memory access primitives.
+pub trait Transport {
+    /// Read `buf.len()` bytes of device memory at `addr`.
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] when the device is absent or the transfer
+    /// fails partway.
+    fn read_mem(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), TransportError>;
+
+    /// Write `data` to device memory at `addr`.
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] when the device is absent or the transfer
+    /// fails partway.
+    fn write_mem(&mut self, addr: u32, data: &[u8]) -> Result<(), TransportError>;
+
+    /// Start CPU execution at `entry` (releases the core out of reset).
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] when the device is absent or the command
+    /// fails.
+    fn exec(&mut self, entry: u32) -> Result<(), TransportError>;
+}
+
+/// Encode the 16-byte USB command header.
+fn header(magic: u32, addr: u32, len: u32) -> [u8; USB_CMD_HEADER_LEN] {
+    let mut b = [0u8; USB_CMD_HEADER_LEN];
+    b[0..4].copy_from_slice(&magic.to_le_bytes());
+    b[4..8].copy_from_slice(&addr.to_le_bytes());
+    b[8..12].copy_from_slice(&len.to_le_bytes());
+    // bytes 12..16 stay zero, matching the original header.
+    b
+}
+
+/// One attachable HCProgrammer dongle.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeviceInfo {
+    /// USB bus number.
+    pub bus: u8,
+    /// Device address on the bus (changes on replug).
+    pub address: u8,
+    /// USB serial-number string, when the device exposes one.
+    pub serial: Option<String>,
+}
+
+/// Enumerate all attached dongles matching
+/// `VID 0x6871 / PID 0x1700` with bulk endpoints.
+///
+/// # Errors
+/// Only fails when libusb itself cannot enumerate (missing permissions,
+/// no backend); individual unusable devices are skipped silently.
+pub fn list_flash_devices() -> Result<Vec<DeviceInfo>, TransportError> {
+    let ctx = rusb::Context::new().map_err(|e| TransportError::Usb(e.to_string()))?;
+    let mut out = Vec::new();
+    for device in ctx.devices().map_err(|e| TransportError::Usb(e.to_string()))?.iter() {
+        let Ok(desc) = device.device_descriptor() else {
+            continue;
+        };
+        if desc.vendor_id() != USB_VID || desc.product_id() != USB_PID {
+            continue;
+        }
+        // Skip dongles without the bulk pair the protocol needs.
+        let Ok(config) = device.active_config_descriptor() else {
+            continue;
+        };
+        let has_bulk = config.interfaces().any(|iface| {
+            iface
+                .descriptors()
+                .next()
+                .is_some_and(|s| {
+                    s.endpoint_descriptors().any(|ep| {
+                        ep.direction() == rusb::Direction::Out
+                            && ep.transfer_type() == rusb::TransferType::Bulk
+                    }) && s.endpoint_descriptors().any(|ep| {
+                        ep.direction() == rusb::Direction::In
+                            && ep.transfer_type() == rusb::TransferType::Bulk
+                    })
+                })
+        });
+        if !has_bulk {
+            continue;
+        }
+        let serial = device
+            .open()
+            .ok()
+            .and_then(|h| {
+                desc.serial_number_string_index()
+                    .and_then(|i| h.read_string_descriptor_ascii(i).ok())
+            })
+            .filter(|s| !s.is_empty());
+        out.push(DeviceInfo {
+            bus: device.bus_number(),
+            address: device.address(),
+            serial,
+        });
+    }
+    Ok(out)
+}
+
+/// In-memory fake device: a flat little-endian u32 word map.
+///
+/// Reads of unwritten words return 0, mirroring the test expectations for
+/// polling opcodes.
+#[derive(Debug, Clone, Default)]
+pub struct MockTransport {
+    mem: Arc<Mutex<HashMap<u32, u32>>>,
+    fail_next_ops: Arc<Mutex<usize>>,
+}
+
+impl MockTransport {
+    /// Create an empty fake device.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Seed one little-endian u32 word.
+    pub fn seed_word(&self, addr: u32, value: u32) {
+        self.mem.lock().map(|mut m| m.insert(addr, value)).ok();
+    }
+
+    /// Make the next `n` operations fail (error-injection tests).
+    pub fn fail_next(&self, n: usize) {
+        self.fail_next_ops.lock().map(|mut f| *f = n).ok();
+    }
+
+    fn maybe_fail(&self) -> Result<(), TransportError> {
+        let mut f = self.fail_next_ops.lock().map_err(|_| {
+            TransportError::Protocol("mock lock poisoned".into())
+        })?;
+        if *f > 0 {
+            *f -= 1;
+            return Err(TransportError::Usb("mock failure injected".into()));
+        }
+        Ok(())
+    }
+}
+
+impl Transport for MockTransport {
+    fn read_mem(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), TransportError> {
+        self.maybe_fail()?;
+        let m = self
+            .mem
+            .lock()
+            .map_err(|_| TransportError::Protocol("mock lock poisoned".into()))?;
+        for (i, b) in buf.iter_mut().enumerate() {
+            let word_addr = addr + (i as u32 / 4) * 4;
+            let word = m.get(&word_addr).copied().unwrap_or(0);
+            *b = (word >> ((i as u32 % 4) * 8)) as u8;
+        }
+        Ok(())
+    }
+
+    fn write_mem(&mut self, addr: u32, data: &[u8]) -> Result<(), TransportError> {
+        self.maybe_fail()?;
+        let mut m = self
+            .mem
+            .lock()
+            .map_err(|_| TransportError::Protocol("mock lock poisoned".into()))?;
+        for (i, b) in data.iter().enumerate() {
+            let word_addr = addr + (i as u32 / 4) * 4;
+            let mask = 0xFFu32 << ((i as u32 % 4) * 8);
+            let entry = m.entry(word_addr).or_insert(0);
+            *entry = (*entry & !mask) | ((*b as u32) << ((i as u32 % 4) * 8));
+        }
+        Ok(())
+    }
+
+    fn exec(&mut self, _entry: u32) -> Result<(), TransportError> {
+        self.maybe_fail()
+    }
+}
+
+/// USB bulk transport speaking the HCProgrammer device protocol.
+///
+/// Wire shape (recovered from `FUN_00420e00` / `FUN_00420f80` /
+/// `FUN_00421150`):
+///
+/// - read:  OUT `[0x1992B0B1, addr, n, 0]`, IN `n` bytes (max 0x200/trx)
+/// - write: OUT `[0x1991A0A1, addr, n, 0]`, OUT data (max 0x400/trx),
+///   IN 4-byte status (value not validated by the original)
+/// - exec:  OUT `[0x1993C0C1, 0, entry, 0]`
+pub struct UsbTransport {
+    device: rusb::DeviceHandle<rusb::Context>,
+    out_ep: u8,
+    in_ep: u8,
+    timeout: std::time::Duration,
+}
+
+impl std::fmt::Debug for UsbTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UsbTransport").finish_non_exhaustive()
+    }
+}
+
+impl UsbTransport {
+    /// Open the first matching device and claim its first interface,
+    /// picking the first bulk OUT/IN endpoint pair.
+    ///
+    /// On Windows this requires the vendor WinUSB driver
+    /// (`HiChip16xxUSB.inf`, VID_1CBE&PID_0005 co-installer payload) to be
+    /// bound to the dongle; libusb reaches the device through WinUSB.
+    ///
+    /// # Errors
+    /// - [`TransportError::Usb`] when enumeration fails, the device is
+    ///   absent, the interface cannot be claimed, or no bulk endpoint pair
+    ///   exists.
+    pub fn open() -> Result<Self, TransportError> {
+        let ctx = rusb::Context::new().map_err(|e| TransportError::Usb(e.to_string()))?;
+        Self::open_with_filter(&ctx, None)
+    }
+
+    /// Open the matching device at a specific bus/address. Pair with
+    /// [`list_flash_devices`] so the UI can target one dongle among many.
+    ///
+    /// # Errors
+    /// Same as [`UsbTransport::open`], plus "device vanished" if the
+    /// location no longer holds a matching device.
+    pub fn open_by_location(bus: u8, address: u8) -> Result<Self, TransportError> {
+        let ctx = rusb::Context::new().map_err(|e| TransportError::Usb(e.to_string()))?;
+        Self::open_with_filter(&ctx, Some((bus, address)))
+    }
+
+    /// Adjust transfer timeout (default 5 s).
+    pub fn set_timeout(&mut self, timeout: std::time::Duration) {
+        self.timeout = timeout;
+    }
+
+    fn open_with_filter(
+        ctx: &rusb::Context,
+        location: Option<(u8, u8)>,
+    ) -> Result<Self, TransportError> {
+        let mut found: Option<(rusb::Device<rusb::Context>, u8, u8)> = None;
+        for device in ctx.devices().map_err(|e| TransportError::Usb(e.to_string()))?.iter() {
+            if let Some((bus, addr)) = location
+                && (device.bus_number() != bus || device.address() != addr)
+            {
+                continue;
+            }
+            let desc = device
+                .device_descriptor()
+                .map_err(|e| TransportError::Usb(e.to_string()))?;
+            if desc.vendor_id() != USB_VID || desc.product_id() != USB_PID {
+                continue;
+            }
+            let config = device
+                .active_config_descriptor()
+                .map_err(|e| TransportError::Usb(e.to_string()))?;
+            for iface in config.interfaces() {
+                // Only the first alternate setting of each interface.
+                let Some(setting) = iface.descriptors().next() else {
+                    continue;
+                };
+                let out_ep = setting.endpoint_descriptors().find(|ep| {
+                    ep.direction() == rusb::Direction::Out
+                        && ep.transfer_type() == rusb::TransferType::Bulk
+                });
+                let in_ep = setting.endpoint_descriptors().find(|ep| {
+                    ep.direction() == rusb::Direction::In
+                        && ep.transfer_type() == rusb::TransferType::Bulk
+                });
+                if let (Some(o), Some(i)) = (out_ep, in_ep) {
+                    found = Some((device, o.address(), i.address()));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let Some((device, out_ep, in_ep)) = found else {
+            return Err(TransportError::Usb(match location {
+                Some((bus, addr)) => format!(
+                    "no USB device {USB_VID:#06x}:{USB_PID:#06x} at bus {bus} addr {addr}"
+                ),
+                None => format!("no USB device {USB_VID:#06x}:{USB_PID:#06x} found"),
+            }));
+        };
+        Self::from_device(device, out_ep, in_ep)
+    }
+
+    fn from_device(
+        device: rusb::Device<rusb::Context>,
+        out_ep: u8,
+        in_ep: u8,
+    ) -> Result<Self, TransportError> {
+        let handle = device
+            .open()
+            .map_err(|e| TransportError::Usb(e.to_string()))?;
+        // Detach kernel drivers when possible so the interface can be claimed.
+        let _ = handle.set_auto_detach_kernel_driver(true);
+        handle
+            .claim_interface(0)
+            .map_err(|e| TransportError::Usb(format!("claim interface 0: {e}")))?;
+        Ok(Self {
+            device: handle,
+            out_ep,
+            in_ep,
+            timeout: std::time::Duration::from_secs(5),
+        })
+    }
+
+    /// One raw bulk OUT transfer.
+    fn write_raw(&self, data: &[u8]) -> Result<(), TransportError> {
+        self.device
+            .write_bulk(self.out_ep, data, self.timeout)
+            .map(|_| ())
+            .map_err(|e| TransportError::Usb(e.to_string()))
+    }
+
+    /// One raw bulk IN transfer; returns bytes actually received.
+    fn read_raw(&self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        self.device
+            .read_bulk(self.in_ep, buf, self.timeout)
+            .map_err(|e| TransportError::Usb(e.to_string()))
+    }
+}
+
+impl Transport for UsbTransport {
+    fn read_mem(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), TransportError> {
+        let mut off = 0usize;
+        while off < buf.len() {
+            let n = (buf.len() - off).min(USB_READ_CHUNK);
+            self.write_raw(&header(CMD_READ_MAGIC, addr + off as u32, n as u32))?;
+            let got = self.read_raw(&mut buf[off..off + n])?;
+            if got != n {
+                return Err(TransportError::Protocol(format!(
+                    "short read at {addr:#010x}+{off:#x}: {got} of {n} bytes"
+                )));
+            }
+            off += n;
+        }
+        Ok(())
+    }
+
+    fn write_mem(&mut self, addr: u32, data: &[u8]) -> Result<(), TransportError> {
+        let mut off = 0usize;
+        while off < data.len() {
+            let n = (data.len() - off).min(USB_WRITE_CHUNK);
+            self.write_raw(&header(
+                CMD_WRITE_MAGIC,
+                addr + off as u32,
+                n as u32,
+            ))?;
+            self.write_raw(&data[off..off + n])?;
+            let mut status = [0u8; 4];
+            let got = self.read_raw(&mut status)?;
+            if got != 4 {
+                return Err(TransportError::Protocol(format!(
+                    "short write-status at {addr:#010x}+{off:#x}: {got} of 4 bytes"
+                )));
+            }
+            off += n;
+        }
+        Ok(())
+    }
+
+    fn exec(&mut self, entry: u32) -> Result<(), TransportError> {
+        self.write_raw(&header(CMD_EXEC_MAGIC, 0, entry))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{header, MockTransport, Transport, TransportError, USB_CMD_HEADER_LEN};
+    use crate::protocol::{CMD_EXEC_MAGIC, CMD_READ_MAGIC, CMD_WRITE_MAGIC};
+
+    #[test]
+    fn header_layout() {
+        for (magic, addr, len) in [
+            (CMD_READ_MAGIC, 0xA000_1000u32, 0x1234u32),
+            (CMD_WRITE_MAGIC, 0x8000_0100, 0x1C),
+            (CMD_EXEC_MAGIC, 0, 0xA000_1000),
+        ] {
+            let h = header(magic, addr, len);
+            assert_eq!(h.len(), USB_CMD_HEADER_LEN);
+            assert_eq!(&h[0..4], &magic.to_le_bytes());
+            assert_eq!(&h[4..8], &addr.to_le_bytes());
+            assert_eq!(&h[8..12], &len.to_le_bytes());
+            assert!(h[12..].iter().all(|&x| x == 0));
+        }
+    }
+
+    #[test]
+    fn mock_word_roundtrip() {
+        let mut t = MockTransport::new();
+        t.write_mem(0xA000_01F0, &0x3210_ABCDu32.to_le_bytes())
+            .expect("write");
+        let mut b = [0u8; 4];
+        t.read_mem(0xA000_01F0, &mut b).expect("read");
+        assert_eq!(u32::from_le_bytes(b), 0x3210_ABCD);
+    }
+
+    #[test]
+    fn mock_byte_granularity() {
+        let mut t = MockTransport::new();
+        t.write_mem(0xB880_0010, &[0x5A]).expect("byte write");
+        let mut b = [0u8; 4];
+        t.read_mem(0xB880_0010, &mut b).expect("read");
+        assert_eq!(u32::from_le_bytes(b), 0x5A);
+    }
+
+    #[test]
+    fn mock_failure_injection() {
+        let mut t = MockTransport::new();
+        t.fail_next(1);
+        assert!(matches!(
+            t.write_mem(0, &[1, 2, 3]),
+            Err(TransportError::Usb(_))
+        ));
+        // Recovered after the injected failure.
+        t.write_mem(0, &[1, 2, 3]).expect("subsequent op ok");
+    }
+}

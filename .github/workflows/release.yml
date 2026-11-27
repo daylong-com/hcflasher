@@ -1,0 +1,108 @@
+# Builds installers and publishes them on the GitHub release page. Start it
+# either way:
+#   - push a version tag:  git tag v0.1.0 && git push origin v0.1.0
+#   - Actions → Release → "Run workflow", entering the version; the tag is
+#     then created on the selected commit.
+# Versions with a pre-release part (-alpha, -beta, -rc) are marked pre-release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag to create and release, e.g. v0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  create-release:
+    name: Create draft release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      release_id: ${{ steps.create.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not a version tag like v0.1.0 or v0.1.0-alpha.1"
+            exit 1
+          fi
+          prerelease=false
+          if [[ "$TAG" == *-* ]]; then prerelease=true; fi
+          repo="${{ github.repository }}"
+          id=$(gh api "repos/$repo/releases?per_page=50" \
+            --jq ".[] | select(.name == \"HCFlasher $TAG\") | .id" | head -n1)
+          if [[ "$id" =~ ^[0-9]+$ ]]; then
+            gh api -X PATCH "repos/$repo/releases/$id" -F draft=true \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
+              -F prerelease=$prerelease --jq .id
+          else
+            id=$(gh api "repos/$repo/releases" -f tag_name="$TAG" \
+              -f target_commitish="$GITHUB_SHA" -f name="HCFlasher $TAG" \
+              -F draft=true -F prerelease=$prerelease --jq .id)
+          fi
+          if [[ ! "$id" =~ ^[0-9]+$ ]]; then
+            echo "::error::could not create or find the release for $TAG"
+            exit 1
+          fi
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            platform: windows-latest
+            args: --bundles nsis
+            plain_binary: true
+          - name: Linux x64
+            platform: ubuntu-22.04
+            args: --bundles deb,appimage
+            plain_binary: false
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev librsvg2-dev \
+            libayatana-appindicator3-dev libudev-dev patchelf
+
+      # The toolchain comes from rust-toolchain.toml.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: app
+        run: npm ci
+
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          projectPath: app
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          args: ${{ matrix.args }}
+          uploadPlainBinary: ${{ matrix.plain_binary }}

@@ -1,0 +1,5 @@
+# Pinned so local builds and CI see exactly the same compiler and lints.
+# Same channel as port-pilot so the crate can be lifted into that workspace later.
+[toolchain]
+channel = "1.97.0"
+components = ["rustfmt", "clippy"]
