@@ -104,7 +104,10 @@ pub fn spawn_watcher(app: AppHandle) {
             }),
         );
     }
-    let mut failed: HashSet<String> = HashSet::new();
+    // 日志去重集合:同一 symlink 的失败警告只打一次;成功后移除。
+    // 注意:失败本身不做永久拉黑 —— 目标处理 0xA5 锁存约需 1 秒
+    // (期间枚举可能消失再回来),必须每轮重试。
+    let mut warned: HashSet<String> = HashSet::new();
     let mut tick: u64 = 0;
     std::thread::spawn(move || loop {
         tick += 1;
@@ -157,50 +160,50 @@ pub fn spawn_watcher(app: AppHandle) {
             }
             match hcflasher_core::win_driver::DriverTransport::open(&symlink) {
                 Ok(mut t) => {
-                    // 与原版一致:会话建立即写 0xA5 并做 0x5A 读回握手;
-                    // 失败(设备刚离开/不在烧录模式)不保留句柄。
-                    let latch_ok = (|| {
-                        t.write_mem(hcflasher_core::protocol::REG_GPIO_RESET, &[0xA5])?;
-                        let mut echo = [0u8; 1];
-                        t.read_mem(hcflasher_core::protocol::REG_GPIO_RESET, &mut echo)?;
-                        if echo[0] != 0x5A {
-                            return Err(format!("读回 0x{:02X} ≠ 0x5A", echo[0]));
-                        }
-                        Ok(())
-                    })();
-                    match latch_ok {
-                        Err(e) => {
-                            if failed.insert(symlink.clone()) {
-                                let _ = app.emit(
-                                    "flash://event",
-                                    FlashEventPayload::new(
-                                        &symlink,
-                                        "hold-failed",
-                                        format!("0xA5/0x5A 握手失败(设备可能已离开,持续重试): {e}"),
-                                        None,
-                                        LogLevel::Warn,
+                    // 会话建立:写 0xA5 锁存(原版新建记录时写入;读回值仅
+                    // 诊断,0x5A=WinUSB 分支,非门禁)。写失败(设备刚离开)
+                    // 才丢弃句柄。
+                    let latch_msg = match t
+                        .write_mem(hcflasher_core::protocol::REG_GPIO_RESET, &[0xA5])
+                    {
+                        Ok(()) => {
+                            let mut echo = [0u8; 1];
+                            let _ = t.read_mem(hcflasher_core::protocol::REG_GPIO_RESET, &mut echo);
+                            warned.remove(&symlink);
+                            held.insert(symlink.clone(), Box::new(t));
+                            let _ = app.emit(
+                                "device://held",
+                                FlashEventPayload::new(
+                                    &symlink,
+                                    "held",
+                                    format!(
+                                        "发现厂商驱动设备,0xA5 锁存 ✓(回显 0x{:02X}),句柄已持有",
+                                        echo[0]
                                     ),
-                                );
-                            }
+                                    None,
+                                    LogLevel::Ok,
+                                ),
+                            );
                             continue;
                         }
-                        Ok(()) => {}
+                        Err(e) => format!("0xA5 锁存失败(设备可能已离开,持续重试): {e}"),
+                    };
+                    if warned.insert(symlink.clone()) {
+                        let _ = app.emit(
+                            "flash://event",
+                            FlashEventPayload::new(
+                                &symlink,
+                                "hold-failed",
+                                latch_msg,
+                                None,
+                                LogLevel::Warn,
+                            ),
+                        );
                     }
-                    held.insert(symlink.clone(), Box::new(t));
-                    let _ = app.emit(
-                        "device://held",
-                        FlashEventPayload::new(
-                            &symlink,
-                            "held",
-                            String::from("发现厂商驱动设备,0xA5/0x5A 握手 ✓,句柄已持有"),
-                            None,
-                            LogLevel::Ok,
-                        ),
-                    );
                 }
                 Err(e) => {
                     // 每实例只警告一次,之后静默重试
-                    if failed.insert(symlink.clone()) {
+                    if warned.insert(symlink.clone()) {
                         let _ = app.emit(
                             "flash://event",
                             FlashEventPayload::new(
@@ -273,12 +276,22 @@ impl FlashEventPayload {
                 None,
                 LogLevel::Info,
             ),
-            FlashEvent::SessionHandshakeFailed { echo } => Self::new(
+            FlashEvent::SessionLatchEcho { echo } => Self::new(
                 device,
                 "latch",
-                format!("0x5A 读回握手失败(实得 0x{echo:02X})· 目标不在烧录模式"),
+                format!("0xA5 锁存回显 0x{echo:02X}(0x5A=WinUSB 模式)"),
                 None,
-                LogLevel::Err,
+                LogLevel::Debug,
+            ),
+            FlashEvent::BootParamsProbe { magic, dst, opts, flag, fw_size, ok } => Self::new(
+                device,
+                "probe",
+                format!(
+                    "boot 参数探针: magic={magic:#010x} dst={dst:#010x} opts={opts:#010x}                      flag={flag:#010x} size={fw_size:#010x} {}",
+                    if *ok { "✓" } else { "✗ 已破坏" }
+                ),
+                None,
+                if *ok { LogLevel::Ok } else { LogLevel::Err },
             ),
             FlashEvent::SessionLatched => Self::new(
                 device,
@@ -401,12 +414,19 @@ pub fn firmware_info(path: String) -> Result<FirmwareInfo, String> {
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs());
+    let hdr = image.header_fields();
     Ok(FirmwareInfo {
         size: image.size(),
         crc,
         container: image.is_container(),
         ddrinfo: image.ddrinfo_offset(),
         mtime_unix: mtime,
+        version_raw: hdr.as_ref().map(|h| h.version).unwrap_or(0),
+        product: hdr.as_ref().map(|h| h.board.clone()).unwrap_or_default(),
+        compress_type: hdr.as_ref().map(|h| h.compress_type).unwrap_or(0),
+        ignore_version_check: hdr.as_ref().map(|h| h.ignore_version_check).unwrap_or(0),
+        ignore_version_update: hdr.as_ref().map(|h| h.ignore_version_update).unwrap_or(0),
+        payload_size: hdr.as_ref().map(|h| h.payload_size).unwrap_or(0),
     })
 }
 
@@ -418,6 +438,117 @@ pub struct FirmwareInfo {
     container: bool,
     ddrinfo: Option<usize>,
     mtime_unix: Option<u64>,
+    version_raw: u32,
+    product: String,
+    compress_type: u8,
+    ignore_version_check: u8,
+    ignore_version_update: u8,
+    payload_size: u32,
+}
+
+/// Dump key DDR regions (boot params, updater, FOTA) to files for
+/// offline comparison with the original tool's writes.
+#[tauri::command]
+pub fn snapshot_ddr(app: AppHandle, state: State<'_, JobRegistry>, kind: String, id: String) -> Result<String, String> {
+    let device_id: DeviceId = match kind.as_str() {
+        "driver" => DeviceId::DriverPath { symlink: id.clone() },
+        "libusb" => parse_usb_id(&id)?,
+        other => return Err(format!("未知设备类型: {other}")),
+    };
+    let job_key = id.clone();
+    state
+        .active
+        .lock()
+        .map_err(|_| "active registry poisoned")?
+        .insert(job_key.clone());
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        let job_key2 = job_key.clone();
+        let emit = |msg: String, level: LogLevel| {
+            let _ = app2.emit(
+                "flash://event",
+                FlashEventPayload::new(&job_key2, "snapshot", msg, None, level),
+            );
+        };
+        let mut transport = match open_device(&device_id) {
+            Ok(t) => t,
+            Err(e) => {
+                emit(format!("打开设备失败: {e}"), LogLevel::Err);
+                let _ = app2.state::<JobRegistry>().active.lock().unwrap().remove(&job_key);
+                return;
+            }
+        };
+        use tauri::Manager;
+        use hcflasher_core::protocol::{REG_CHIP_ID, REG_GPIO_RESET};
+        let _ = transport.write_mem(REG_GPIO_RESET, &[0xA5]);
+        let mut id_buf = [0u8; 4];
+        if transport.read_mem(REG_CHIP_ID, &mut id_buf).is_err() {
+            emit("读芯片 ID 失败".into(), LogLevel::Err);
+            return;
+        }
+        let chip = u32::from_le_bytes(id_buf);
+        emit(format!("芯片 ID {chip:#010x}"), LogLevel::Info);
+        // boot 参数块
+        let mut boot = [0u8; 0x400];
+        if transport.read_mem(0xA000_0000, &mut boot).is_err() {
+            emit("读 boot 参数块失败".into(), LogLevel::Err);
+            return;
+        }
+        let fw_size = u32::from_le_bytes(boot[0x1f0..0x1f4].try_into().unwrap()) as usize;
+        let dst = u32::from_le_bytes(boot[0x1f4..0x1f8].try_into().unwrap());
+        emit(
+            format!("boot 参数: fw_size={fw_size:#x} dst={dst:#x} alive=0x{:08x}", {
+                u32::from_le_bytes(boot[0x1fc..0x200].try_into().unwrap())
+            }),
+            LogLevel::Info,
+        );
+        // 输出目录:exe 旁 dumps/
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let out_dir = exe_dir.join("dumps");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let save = |name: &str, addr: u32, len: usize, t: &mut dyn hcflasher_core::transport::Transport| -> Result<String, String> {
+            let mut buf = vec![0u8; len];
+            t.read_mem(addr, &mut buf)
+                .map_err(|e| format!("读 {addr:#010x} 失败: {e}"))?;
+            let p = out_dir.join(name);
+            std::fs::write(&p, &buf).map_err(|e| format!("写 {name} 失败: {e}"))?;
+            Ok(p.display().to_string())
+        };
+        match save("dump-boot.bin", 0xA000_0000, 0x400, transport.as_mut()) {
+            Ok(p) => emit(format!("boot 块已保存: {p}"), LogLevel::Ok),
+            Err(e) => emit(e, LogLevel::Err),
+        }
+        match save("dump-updater.bin", 0xA000_1000, 0x82000, transport.as_mut()) {
+            Ok(p) => emit(format!("updater 区已保存: {p}"), LogLevel::Ok),
+            Err(e) => emit(e, LogLevel::Err),
+        }
+        if fw_size > 0 && fw_size < 0x8000000 {
+            let mut written = 0usize;
+            while written < fw_size {
+                let n = (fw_size - written).min(0x40000);
+                let addr = dst.saturating_add(written as u32);
+                match save(
+                    &format!("dump-fota-part{:02}.bin", written / 0x40000),
+                    addr,
+                    n,
+                    transport.as_mut(),
+                ) {
+                    Ok(p) => emit(format!("FOTA 片段已保存: {p}"), LogLevel::Ok),
+                    Err(e) => {
+                        emit(e, LogLevel::Err);
+                        break;
+                    }
+                }
+                written += n;
+            }
+        }
+        emit("DDR 快照完成".into(), LogLevel::Ok);
+        let _ = app2.state::<JobRegistry>().active.lock().unwrap().remove(&job_key);
+    });
+    Ok(id)
 }
 
 /// Run the registry diagnostic report and emit it as log lines.
@@ -612,6 +743,7 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         firmware_info,
         export_log,
         run_diag,
+        snapshot_ddr,
         flash_device,
         reap_jobs,
     ])

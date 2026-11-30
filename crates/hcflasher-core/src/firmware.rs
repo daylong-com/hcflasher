@@ -16,6 +16,28 @@ pub struct FirmwareImage {
     data: Vec<u8>,
 }
 
+/// Parsed `hcfota_header` fields (diagnostics).
+#[derive(Debug, Clone)]
+pub struct HeaderInfo {
+    /// Word 0 as stored (the CRC fix-up recomputes it).
+    pub crc: u32,
+    pub compress_type: u8,
+    pub ignore_version_check: u8,
+    pub ignore_version_update: u8,
+    /// Raw version word; display as `(v>>16&ff).(v>>8&ff).(v&ff)` —
+    /// 0x00010000 → v1.0.0, matching the original's log.
+    pub version: u32,
+    /// Product/board name (16 bytes at +0x10, NUL-trimmed).
+    pub board: String,
+    pub payload_size: u32,
+}
+
+/// Format a raw version word the way the device-side updater prints it.
+#[must_use]
+pub fn format_version(v: u32) -> String {
+    format!("v{}.{}.{}", (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff)
+}
+
 /// Errors produced when preparing a firmware image.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum FirmwareError {
@@ -108,6 +130,44 @@ impl FirmwareImage {
             }
         }
         Some(words)
+    }
+
+    /// `hcfota_header` 字段(设备端 DWARF 权威布局,packed,64 字节):
+    /// +0 crc / +4 reserved1 / +5 compress_type / +6 ignore_version_check /
+    /// +7 ignore_version_update / +8 version / +12 uncompressed_length /
+    /// +16 board[16] / +32 payload_size
+    #[must_use]
+    pub fn header_fields(&self) -> Option<HeaderInfo> {
+        if self.data.len() < 0x40 {
+            return None;
+        }
+        let w = |off: usize| u32::from_le_bytes(self.data[off..off + 4].try_into().expect("len checked"));
+        let b = |off: usize| self.data[off];
+        Some(HeaderInfo {
+            crc: w(0),
+            compress_type: b(5),
+            ignore_version_check: b(6),
+            ignore_version_update: b(7),
+            version: w(8),
+            board: String::from_utf8_lossy(&self.data[16..32])
+                .trim_end_matches('\0')
+                .trim_end()
+                .to_string(),
+            payload_size: w(32),
+        })
+    }
+
+    /// 下载前修正设备侧约定:`uncompressed_length`(+12)在原始文件里等于
+    /// 整个文件大小(含 0x40 头),而设备端 `hcfota_check` 以它为 payload
+    /// 长度从 0x40 处读取 —— 不修正会多读 0x40 字节导致设备 CRC 校验
+    /// 必然失败。修正后再按"清零 word0 → crc32(全文件) → 回写"的
+    /// 原版口径计算 CRC。
+    pub fn prepare_for_device(&mut self) -> u32 {
+        if self.data.len() >= 0x40 {
+            let payload_len = (self.data.len() - 0x40) as u32;
+            self.data[12..16].copy_from_slice(&payload_len.to_le_bytes());
+        }
+        self.fix_crc()
     }
 
     /// Whether word 4 marks a sectioned container (`0x5A5AA5A5`).

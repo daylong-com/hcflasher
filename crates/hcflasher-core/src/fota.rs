@@ -39,6 +39,9 @@ const DEFAULT_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default control-reply timeout (generous: flashing firmware chunks can
 /// legitimately stall the device for a while).
 const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+/// Default latch-echo wait: the target processes the 0xA5 latch within
+/// ~1s and flips the register to 0x5A (observed on real hardware).
+const DEFAULT_LATCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// Delay between alive polls (original: `Sleep(250)`).
 const ALIVE_POLL: Duration = Duration::from_millis(250);
 /// Delay between progress polls (original: `Sleep(100)`).
@@ -101,8 +104,18 @@ pub enum FlashEvent {
     CrcFixed { old: u32, new: u32 },
     /// Whole-FOTA DDR download progress (full mode).
     FotaWriteProgress { written: u32, total: u32 },
-    /// 0xA5 written but the 0x5A read-back mismatched.
-    SessionHandshakeFailed { echo: u8 },
+    /// Read-back of the latch register after writing 0xA5 (0xA5=普通存储,
+    /// 0x5A=WinUSB 模式回显;两者都继续,仅诊断意义)。
+    SessionLatchEcho { echo: u8 },
+    /// Post-download probe of the boot parameter block.
+    BootParamsProbe {
+        magic: u32,
+        dst: u32,
+        opts: u32,
+        flag: u32,
+        fw_size: u32,
+        ok: bool,
+    },
     /// 0xA5 latch written to the session GPIO register.
     SessionLatched,
     /// Sampled read-back verification of the DDR download.
@@ -125,6 +138,8 @@ pub struct FlashOptions {
     /// The transport was already latched (0xA5 written) when captured by
     /// the watcher — the original writes it exactly once per session.
     pub session_already_latched: bool,
+    /// How long to wait for the 0x5A latch echo after writing 0xA5.
+    pub latch_timeout: Duration,
     /// How long to wait for each control-mailbox reply before giving up.
     ///
     /// The original polls forever; a bounded wait turns a mid-flash device
@@ -139,6 +154,7 @@ impl Default for FlashOptions {
             external_ddr_script: None,
             skip_reset_gpio: false,
             alive_timeout: DEFAULT_ALIVE_TIMEOUT,
+            latch_timeout: DEFAULT_LATCH_TIMEOUT,
             session_already_latched: false,
             reply_timeout: DEFAULT_REPLY_TIMEOUT,
         }
@@ -163,21 +179,16 @@ pub fn flash_fota(
     // FUN_00420860 在新会话建立时写入,且每个会话只写一次;成功后写
     // 0x00 释放同一寄存器)。没有这一步,目标会在枚举窗口超时后引导
     // 应用固件,EXEC 无效。watcher 捕获时已写过的会话不重复写。
+    // 0xA5 锁存(原版 FUN_00420860 新建记录时写入)。随后读回 1 字节:
+    // 原版在 == 0x5A 时复制 WinUSB 模式字段,否则仅记录 "Connected" 并
+    // 照常继续(0x4204C1 的 else 分支)—— 读回值不是门禁,仅作诊断。
     if !options.session_already_latched {
         transport.write_mem(REG_GPIO_RESET, &[0xA5])?;
     }
-    // 'Z' 读回握手(原版 0x4204C1/0x4204F6):写 0xA5 后读回 1 字节必须为
-    // 0x5A —— 这是目标确实处于烧录模式的唯一证据。不等时原版不置就绪。
     {
         let mut echo = [0u8; 1];
         transport.read_mem(REG_GPIO_RESET, &mut echo)?;
-        if echo[0] != 0x5A {
-            on_event(FlashEvent::SessionHandshakeFailed { echo: echo[0] });
-            return Err(FlashError::Firmware(format!(
-                "目标不在烧录模式: 0xB8818A02 读回 0x{:02X}(期望 0x5A)。                 请确认已按复位且目标进入 bootloader",
-                echo[0]
-            )));
-        }
+        on_event(FlashEvent::SessionLatchEcho { echo: echo[0] });
         on_event(FlashEvent::SessionLatched);
     }
 
@@ -225,8 +236,8 @@ pub fn flash_fota(
         transport.write_mem(DDR_FOTA_HEADER, firmware.header()?)?;
     }
     transport.write_mem(DDR_BOOT_FLAG, &0u32.to_le_bytes())?;
-    // 原版默认源 = 固件内嵌 updater(解析器提取,无日志路径;+0x2C2C)。
-    // 无内嵌分区时回退内置镜像。
+    // 原版默认源 = 固件内嵌 updater(解析器提取,无日志路径;+0x2C2C),
+    // 与固件配套。无内嵌分区时回退内置镜像。
     let updater_owned = firmware.embedded_updater();
     let updater: &[u8] = match &updater_owned {
         Some(v) => v,
@@ -293,6 +304,37 @@ pub fn flash_fota(
                     "DDR 写入校验失败 @ {off:#010x}+{first_diff:#x}: 期望 {exp_hex} / 实得 {got_hex}({kind})"
                 )));
             }
+        }
+    }
+
+    // 4c. 探针:FOTA 大批量写入后,读回 boot 参数区核对 —— 若 dongle 写路径
+    // 有越界/破坏,这里会直接暴露(参数区紧邻 updater 镜像下方)
+    {
+        // boot 参数布局:1ec=magic 1f0=fw_size 1f4=dst 1f8=opts 1fc=flag
+        let mut bp = [0u8; 0x14]; // 0xa00001ec..0xa0000200
+        transport.read_mem(DDR_BOOT_MAGIC, &mut bp)?;
+        let magic = u32::from_le_bytes(bp[0..4].try_into().expect("20 bytes"));
+        let fw_size = u32::from_le_bytes(bp[4..8].try_into().expect("20 bytes"));
+        let dst = u32::from_le_bytes(bp[8..12].try_into().expect("20 bytes"));
+        let opts = u32::from_le_bytes(bp[12..16].try_into().expect("20 bytes"));
+        let flag = u32::from_le_bytes(bp[16..20].try_into().expect("20 bytes"));
+        let ok = magic == BOOT_MAGIC_FULL_FOTA
+            && dst == (if full { DDR_FOTA_FULL } else { DDR_FOTA_HEADER })
+            && opts == options.boot_opts
+            && flag == 0
+            && fw_size == firmware.size() as u32;
+        on_event(FlashEvent::BootParamsProbe {
+            magic,
+            dst,
+            opts,
+            flag,
+            fw_size,
+            ok,
+        });
+        if !ok {
+            return Err(FlashError::Firmware(format!(
+                "FOTA 写入后 boot 参数被破坏: magic={magic:#010x} fw_size={fw_size:#010x} dst={dst:#010x} opts={opts:#010x} flag={flag:#010x}"
+            )));
         }
     }
 
@@ -434,13 +476,13 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    /// 模拟设备侧锁存回显:读 0xB8818A02 返回 0x5A(真机的 ROM 逻辑)。
+    /// 模拟设备侧锁存寄存器:普通存储,读回写入值(0xA5)。
     struct LatchEcho<T: Transport>(T);
 
     impl<T: Transport> Transport for LatchEcho<T> {
         fn read_mem(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), TransportError> {
             if addr == REG_GPIO_RESET && !buf.is_empty() {
-                buf[0] = 0x5A;
+                buf[0] = 0xA5;
                 if buf.len() > 1 {
                     self.0.read_mem(addr, &mut buf[1..])?;
                 }

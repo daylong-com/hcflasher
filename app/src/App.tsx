@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 
@@ -33,7 +34,17 @@ interface FirmwareInfo {
   container: boolean;
   ddrinfo: number | null;
   mtime_unix: number | null;
+  version_raw: number;
+  product: string;
+  compress_type: number;
+  ignore_version_check: number;
+  ignore_version_update: number;
+  payload_size: number;
 }
+
+/** hcfota_header 的 version word → vMAJ.MIN.REV(与设备端 printf 口径一致)。 */
+const fmtVersion = (v: number): string =>
+  `v${(v >> 16) & 0xff}.${(v >> 8) & 0xff}.${v & 0xff}`;
 
 /** 从厂商驱动 symlink 提取简短设备名(烧录器 #实例尾号)。 */
 const shortDeviceName = (id: string, kind: string): string => {
@@ -98,11 +109,22 @@ export function App() {
   const [autoScroll, setAutoScroll] = useState<boolean>(true);
   const [copied, setCopied] = useState<boolean>(false);
   const [dragOver, setDragOver] = useState<boolean>(false);
+  const [appVersion, setAppVersion] = useState<string>("");
   const logRef = useRef<HTMLDivElement>(null);
 
   const appendLog = useCallback((line: LogLine) => {
     setLogs((prev) => [...prev.slice(-2000), line]);
   }, []);
+
+  // 启动日志:程序版本(排在日志最前)
+  useEffect(() => {
+    getVersion()
+      .then((v) => {
+        setAppVersion(v);
+        appendLog({ time: now(), source: "app", level: "info", message: `HCFlasher v${v} 启动` });
+      })
+      .catch(() => setAppVersion("dev"));
+  }, [appendLog]);
 
   const refresh = useCallback(async () => {
     try {
@@ -123,7 +145,15 @@ export function App() {
       setFirmwarePath(path);
       setFirmwareName(path.split(/[\\/]/).pop() ?? path);
       void invoke<FirmwareInfo>("firmware_info", { path })
-        .then(setFwInfo)
+        .then((info) => {
+          setFwInfo(info);
+          appendLog({ time: now(), source: "firmware", level: "info", message: "Firmware Info:" });
+          appendLog({ time: now(), source: "firmware", level: "info", message: `Version          : ${fmtVersion(info.version_raw)}` });
+          appendLog({ time: now(), source: "firmware", level: "info", message: `Product          : ${info.product || "—"}` });
+          appendLog({ time: now(), source: "firmware", level: "info", message: `Version Check    : ${info.ignore_version_check !== 0 ? "Disabled" : "Enabled"}` });
+          appendLog({ time: now(), source: "firmware", level: "info", message: `Sysdata Update   : ${info.ignore_version_update !== 0 ? "Disabled" : "Enabled"}` });
+          appendLog({ time: now(), source: "firmware", level: "dbg", message: `Size ${info.size} B · CRC 0x${info.crc.toString(16).toUpperCase().padStart(8, "0")} · payload ${info.payload_size} B · compress ${info.compress_type}` });
+        })
         .catch(() => setFwInfo(null));
     },
     [],
@@ -327,7 +357,10 @@ export function App() {
         <div className="brand">
           <div className="logo">HC</div>
           <div>
-            <h1>HCFlasher</h1>
+            <h1>
+              HCFlasher
+              <span className="ver">v{appVersion || "…"}</span>
+            </h1>
             <p>HiChip HC15xx / HC16xx · FOTA 烧录 · USB</p>
           </div>
         </div>
@@ -404,6 +437,22 @@ export function App() {
                   </span>
                 </div>
                 <div className="row">
+                  <span className="k">Version</span>
+                  <span className="v mono">{fmtVersion(fwInfo.version_raw)}</span>
+                </div>
+                <div className="row">
+                  <span className="k">Product</span>
+                  <span className="v">{fwInfo.product || "—"}</span>
+                </div>
+                <div className="row">
+                  <span className="k">Version Check</span>
+                  <span className="v">{fwInfo.ignore_version_check !== 0 ? "Disabled" : "Enabled"}</span>
+                </div>
+                <div className="row">
+                  <span className="k">Sysdata Update</span>
+                  <span className="v">{fwInfo.ignore_version_update !== 0 ? "Disabled" : "Enabled"}</span>
+                </div>
+                <div className="row">
                   <span className="k">修改时间</span>
                   <span className="v">{fmtTime(fwInfo.mtime_unix)}</span>
                 </div>
@@ -460,13 +509,40 @@ export function App() {
                       </div>
                       <div className="foot">
                         <span className="pct">{pct}%</span>
-                        <button
-                          className="btn small"
-                          disabled={isBusy || !firmwarePath}
-                          onClick={() => startFlash(d)}
-                        >
-                          开始烧写
-                        </button>
+                        <div className="dev-btns">
+                          <button
+                            className="btn small"
+                            disabled={isBusy || !firmwarePath}
+                            onClick={() => startFlash(d)}
+                          >
+                            开始烧写
+                          </button>
+                          <button
+                            className="btn small"
+                            disabled={isBusy}
+                            onClick={() => {
+                              setBusy((prev) => new Set(prev).add(key));
+                              void invoke("snapshot_ddr", { kind: d.kind, id: d.id })
+                                .catch((e) => {
+                                  appendLog({
+                                    time: now(),
+                                    source: key,
+                                    level: "err",
+                                    message: `快照失败: ${String(e)}`,
+                                  });
+                                })
+                                .finally(() => {
+                                  setBusy((prev) => {
+                                    const next = new Set(prev);
+                                    next.delete(key);
+                                    return next;
+                                  });
+                                });
+                            }}
+                          >
+                            DDR 快照
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
