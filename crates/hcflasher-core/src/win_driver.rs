@@ -34,10 +34,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-use crate::protocol::{
-    CMD_EXEC_MAGIC, CMD_READ_MAGIC, CMD_WRITE_MAGIC, USB_READ_CHUNK, USB_WRITE_CHUNK,
-};
-use crate::transport::{header, DeviceInfo, Transport, TransportError, USB_IDS};
+use crate::protocol::{CMD_READ_MAGIC, CMD_WRITE_MAGIC, USB_READ_CHUNK, USB_WRITE_CHUNK};
+use crate::transport::{exec_frame, header, DeviceInfo, Transport, TransportError, USB_IDS};
 
 /// Registry root the PnP manager publishes device interfaces under.
 const DEVICE_CLASSES_KEY: &str = "SYSTEM\\CurrentControlSet\\Control\\DeviceClasses";
@@ -264,6 +262,10 @@ fn scan_registry() -> Vec<RegistryInstance> {
 /// forever, which turns a dead session into a permanently hung thread.
 pub struct DriverTransport {
     handle: HANDLE,
+    /// 打开本会话所用的设备接口 symlink —— 目标重枚举后用它重开同一物理
+    /// 设备(USB 设备实例路径在同一端口上跨重枚举稳定;若目标以另一组
+    /// VID/PID 重枚举,重扫时会一并匹配)。
+    symlink: String,
     /// Per-operation wait timeout.
     op_timeout: std::time::Duration,
 }
@@ -275,6 +277,18 @@ impl DriverTransport {
     /// [`TransportError::Usb`] when `CreateFileW` fails (driver not loaded,
     /// device gone, or the handle already held by another process).
     pub fn open(symlink: &str) -> Result<Self, TransportError> {
+        Ok(Self {
+            handle: Self::open_handle(symlink)?,
+            symlink: symlink.to_string(),
+            op_timeout: std::time::Duration::from_secs(30),
+        })
+    }
+
+    /// Raw `CreateFileW` on the device interface — shared by [`Self::open`]
+    /// and the re-enumeration recovery (the latter needs the bare handle:
+    /// `DriverTransport` implements `Drop`, so its fields cannot be moved
+    /// out).
+    fn open_handle(symlink: &str) -> Result<HANDLE, TransportError> {
         let path = wide(symlink);
         let handle = unsafe {
             CreateFileW(
@@ -287,20 +301,38 @@ impl DriverTransport {
                 None,
             )
         };
-        let handle = handle.map_err(|e| {
+        handle.map_err(|e| {
             TransportError::Usb(format!("CreateFileW on vendor driver interface: {e}"))
-        })?;
-        Ok(Self {
-            handle,
-            op_timeout: std::time::Duration::from_secs(30),
         })
+    }
+
+    /// 重枚举恢复窗口:目标 EXEC 后复位自身 USB 并重新枚举(原版抓包:
+    /// EXEC 后 dev8 消失、~1s 内 dev12 出现,后续 alive/信箱全部在新设备上)。
+    const REOPEN_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+    /// 重枚举恢复的扫描间隔。
+    const REOPEN_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+    /// 恢复期间的单次操作超时:设备可能在位但不应答(updater 等会话标记/
+    /// 协议未启动),30s 全额等待会把恢复循环拖成分钟级静默。
+    const RECOVERY_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    /// 常规单次操作超时。
+    const RECOVERY_OP_TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// 进入恢复模式:缩短单次操作超时(垂死设备上挂起的 I/O 取消很快,
+    /// 但不应答的设备上 30s 全额等待会吃光恢复预算)。
+    fn recovery_enter(&mut self) {
+        self.op_timeout = Self::RECOVERY_OP_TIMEOUT;
+    }
+
+    /// 退出恢复模式:恢复常规超时。
+    fn recovery_exit(&mut self) {
+        self.op_timeout = Self::RECOVERY_OP_TIMEOUT_MAX;
     }
 
     /// Run one overlapped transfer with a bounded wait. On timeout the
     /// pending I/O is cancelled so a dead session fails fast instead of
     /// blocking forever (the original waits indefinitely on the event).
-    fn xfer(
-        &self,
+    fn xfer_once(
+        &mut self,
         write: Option<&[u8]>,
         mut read: Option<&mut [u8]>,
         kind: &str,
@@ -362,8 +394,37 @@ impl DriverTransport {
         Ok(transferred)
     }
 
-    fn write_raw(&self, data: &[u8]) -> Result<(), TransportError> {
-        let sent = self.xfer(Some(data), None, "WriteFile")?;
+    /// 一轮重扫 + 重开(目标重枚举后的自愈,单次尝试;重试节奏由
+    /// [`Self::xfer`] 的预算循环控制)。
+    ///
+    /// 语义对齐原版状态机 `FUN_00420860`:旧记录消失(0x10)→ 等设备
+    /// 重现(0x20)→ 重开句柄(0x40),重开时**不重写 0xA5 锁存**。
+    /// 优先重开原 symlink(同一物理端口重枚举后实例路径不变),找不到
+    /// 再尝试其它匹配设备(目标可能以另一组 VID/PID 重枚举)。
+    fn reopen_once(&mut self) -> Result<(), TransportError> {
+        let mut candidates = vec![self.symlink.clone()];
+        for s in setupdi_scan() {
+            if s != self.symlink {
+                candidates.push(s);
+            }
+        }
+        for symlink in candidates {
+            // 首 Option = 原 symlink(同端口重枚举后实例路径不变,关旧
+            // 开新无害);其余 = 可能的新身份(另一组 VID/PID)。
+            if let Ok(new) = Self::open_handle(&symlink) {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = new;
+                self.symlink = symlink;
+                return Ok(());
+            }
+        }
+        Err(TransportError::Usb("no matching device present".into()))
+    }
+
+    fn write_raw(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        let sent = self.xfer_once(Some(data), None, "WriteFile")?;
         if sent as usize != data.len() {
             return Err(TransportError::Usb(format!(
                 "short write: {sent} of {} bytes",
@@ -373,8 +434,8 @@ impl DriverTransport {
         Ok(())
     }
 
-    fn read_raw(&self, buf: &mut [u8]) -> Result<usize, TransportError> {
-        Ok(self.xfer(None, Some(buf), "ReadFile")? as usize)
+    fn read_raw(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+        Ok(self.xfer_once(None, Some(buf), "ReadFile")? as usize)
     }
 }
 
@@ -392,42 +453,143 @@ impl Drop for DriverTransport {
 unsafe impl Send for DriverTransport {}
 
 impl Transport for DriverTransport {
+    /// 读内存:**完整逻辑操作级恢复**。读序列 = OUT 命令头 + IN 数据,
+    /// 两半必须落在同一设备会话上 —— v0.2.38 抓包教训:半序列重试(OUT
+    /// 发到垂死设备、IN 重试到重枚举后的新设备)会让新设备收到无对应
+    /// 命令的裸 IN,永不响应(f45/f46 挂死的 IN 即此)。失败 → 重开句柄
+    /// → **整块重做**。
     fn read_mem(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), TransportError> {
+        let deadline = std::time::Instant::now() + Self::REOPEN_WINDOW;
+        let mut first_err: Option<TransportError> = None;
         let mut off = 0usize;
-        while off < buf.len() {
-            let n = (buf.len() - off).min(USB_READ_CHUNK);
-            self.write_raw(&header(CMD_READ_MAGIC, addr + off as u32, n as u32))?;
-            let got = self.read_raw(&mut buf[off..off + n])?;
-            if got != n {
-                return Err(TransportError::Usb(format!(
-                    "short read at {addr:#010x}+{off:#x}: {got} of {n} bytes"
-                )));
+        loop {
+            let fail = loop {
+                if off >= buf.len() {
+                    break None;
+                }
+                let n = (buf.len() - off).min(USB_READ_CHUNK);
+                let chunk_addr = addr + off as u32;
+                let r = self
+                    .write_raw(&header(CMD_READ_MAGIC, chunk_addr, n as u32))
+                    .and_then(|_| self.read_raw(&mut buf[off..off + n]))
+                    .and_then(|got| {
+                        if got == n {
+                            Ok(())
+                        } else {
+                            Err(TransportError::Usb(format!(
+                                "short read at {chunk_addr:#010x}: {got} of {n} bytes"
+                            )))
+                        }
+                    });
+                match r {
+                    Ok(()) => off += n,
+                    Err(e) => break Some((e, off)),
+                }
+            };
+            match fail {
+                None => {
+                    self.recovery_exit();
+                    return Ok(());
+                }
+                Some((e, at)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    off = at;
+                    if std::time::Instant::now() >= deadline {
+                        self.recovery_exit();
+                        return Err(first_err.expect("set on first failure"));
+                    }
+                    self.recovery_enter();
+                    let _ = self.reopen_once();
+                    std::thread::sleep(Self::REOPEN_POLL);
+                }
             }
-            off += n;
         }
-        Ok(())
     }
 
+    /// 写内存:同 [`Self::read_mem`] 的完整逻辑操作级恢复(OUT 命令头 +
+    /// OUT 数据 + IN 4B 状态为一个不可拆分单元)。
     fn write_mem(&mut self, addr: u32, data: &[u8]) -> Result<(), TransportError> {
+        let deadline = std::time::Instant::now() + Self::REOPEN_WINDOW;
+        let mut first_err: Option<TransportError> = None;
         let mut off = 0usize;
-        while off < data.len() {
-            let n = (data.len() - off).min(USB_WRITE_CHUNK);
-            self.write_raw(&header(CMD_WRITE_MAGIC, addr + off as u32, n as u32))?;
-            self.write_raw(&data[off..off + n])?;
-            let mut status = [0u8; 4];
-            let got = self.read_raw(&mut status)?;
-            if got != 4 {
-                return Err(TransportError::Usb(format!(
-                    "short write-status at {addr:#010x}+{off:#x}: {got} of 4 bytes"
-                )));
+        loop {
+            let fail = loop {
+                if off >= data.len() {
+                    break None;
+                }
+                let n = (data.len() - off).min(USB_WRITE_CHUNK);
+                let chunk_addr = addr + off as u32;
+                let mut status = [0u8; 4];
+                let r = self
+                    .write_raw(&header(CMD_WRITE_MAGIC, chunk_addr, n as u32))
+                    .and_then(|_| self.write_raw(&data[off..off + n]))
+                    .and_then(|_| self.read_raw(&mut status))
+                    .and_then(|got| {
+                        if got == 4 {
+                            Ok(())
+                        } else {
+                            Err(TransportError::Usb(format!(
+                                "short write-status at {chunk_addr:#010x}: {got} of 4 bytes"
+                            )))
+                        }
+                    });
+                match r {
+                    Ok(()) => off += n,
+                    Err(e) => break Some((e, off)),
+                }
+            };
+            match fail {
+                None => {
+                    self.recovery_exit();
+                    return Ok(());
+                }
+                Some((e, at)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    off = at;
+                    if std::time::Instant::now() >= deadline {
+                        self.recovery_exit();
+                        return Err(first_err.expect("set on first failure"));
+                    }
+                    self.recovery_enter();
+                    let _ = self.reopen_once();
+                    std::thread::sleep(Self::REOPEN_POLL);
+                }
             }
-            off += n;
         }
-        Ok(())
     }
 
     fn exec(&mut self, entry: u32) -> Result<(), TransportError> {
-        self.write_raw(&header(CMD_EXEC_MAGIC, 0, entry))
+        // 布局统一走 exec_frame(入口在 +4)。此前这里误用 header(EXEC,
+        // 0, entry) 把入口放进 len 槽,目标读到 0 直接忽略 EXEC ——
+        // v0.2.16-v0.2.30 全部真机失败的根因(Linux 单测只覆盖 libusb
+        // 路径,Windows 路径的字节布局无从验证,见 exec_frame 文档)。
+        // EXEC = 单 OUT 原语,xfer_once 一次成型;失败按操作级恢复重做。
+        let deadline = std::time::Instant::now() + Self::REOPEN_WINDOW;
+        let mut first_err: Option<TransportError> = None;
+        loop {
+            match self.write_raw(&exec_frame(entry)) {
+                Ok(()) => {
+                    self.recovery_exit();
+                    return Ok(());
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        self.recovery_exit();
+                        return Err(first_err.expect("set on first failure"));
+                    }
+                    self.recovery_enter();
+                    let _ = self.reopen_once();
+                    std::thread::sleep(Self::REOPEN_POLL);
+                }
+            }
+        }
     }
 }
 
@@ -591,3 +753,4 @@ pub fn diag_lines() -> Vec<DiagLine> {
     }
     out
 }
+

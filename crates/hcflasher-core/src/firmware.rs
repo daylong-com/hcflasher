@@ -49,6 +49,11 @@ pub enum FirmwareError {
 /// Size of the fixed firmware header whose word 0 carries the CRC.
 pub const HEADER_LEN: usize = crate::protocol::FOTA_HEADER_LEN;
 
+/// payload 区起始文件偏移(64B hcfota_header + 1024B hcfota_payload_header
+/// 条目表)。条目表的 `offset_in_payload` 相对此处 —— 文件偏移 =
+/// [`PAYLOAD_BASE`] + offset_in_payload(docs/HC_FOTA_FORMAT_HANDOFF.md §4)。
+pub const PAYLOAD_BASE: usize = 0x440;
+
 impl FirmwareImage {
     /// Wrap raw file bytes without validating.
     #[must_use]
@@ -180,52 +185,104 @@ impl FirmwareImage {
         u32::from_le_bytes(b) == crate::protocol::FOTA_CONTAINER_MAGIC
     }
 
-    /// Parse the tool-side partition table (real `HCFOTA.bin` layout):
-    /// partition count at 0x14 (byte offset 0x44?), records from 0x18
-    /// (byte 0x60), 32 bytes each `{flags|index, offset, size, addr, type,
-    /// ...}`. Returns `(offset, size, type)` per record.
+    /// 权威条目表解析(hcfota_payload_header @0x40,1024B):
+    /// +0 crc +4 entry_number +0x20 起 31×32B 条目。
+    /// 条目(upgrade 变体,packed 32B):{index, dev_index, dev_type,
+    /// upgrade_enable, offset_in_payload, length, erase_length, entry_type,
+    /// reserved1[3], offset_in_dev, offset_in_blkdev, reserved2[4]}
     #[must_use]
-    pub fn partition_table(&self) -> Vec<(u32, u32, u32)> {
+    pub fn payload_entries(&self) -> Vec<PayloadEntry> {
         let mut out = Vec::new();
-        if self.data.len() < 0x60 + 32 {
+        if self.data.len() < 0x440 {
             return out;
         }
-        let count = u32::from_le_bytes(
-            self.data[0x44..0x48].try_into().expect("len checked"),
-        ) as usize;
-        for i in 0..count.min(64) {
-            let base = 0x60 + i * 32;
-            if base + 32 > self.data.len() {
-                break;
-            }
-            let rec = &self.data[base..base + 32];
-            let offset = u32::from_le_bytes(rec[4..8].try_into().expect("32 bytes"));
-            let size = u32::from_le_bytes(rec[8..12].try_into().expect("32 bytes"));
-            let ty = u32::from_le_bytes(rec[16..20].try_into().expect("32 bytes"));
-            out.push((offset, size, ty));
+        let ph = &self.data[0x40..0x440];
+        let n = u32::from_le_bytes(ph[4..8].try_into().expect("1024B")) as usize;
+        for i in 0..n.min(31) {
+            let base = 0x20 + i * 32;
+            let idx = ph[base];
+            let dev_type = ph[base + 2];
+            let enable = ph[base + 3];
+            let off_pay = u32::from_le_bytes(ph[base + 4..base + 8].try_into().expect("1024B"));
+            let len = u32::from_le_bytes(ph[base + 8..base + 12].try_into().expect("1024B"));
+            let erase = u32::from_le_bytes(ph[base + 12..base + 16].try_into().expect("1024B"));
+            let entry_type = ph[base + 16];
+            let off_dev = u32::from_le_bytes(ph[base + 20..base + 24].try_into().expect("1024B"));
+            out.push(PayloadEntry {
+                index: idx,
+                dev_type,
+                upgrade_enable: enable,
+                offset_in_payload: off_pay,
+                length: len,
+                erase_length: erase,
+                entry_type,
+                offset_in_dev: off_dev,
+            });
         }
         out
     }
 
-    /// Extract the firmware-embedded updater partition (type marker 3,
-    /// observed as partition [1] of the real HCFOTA.bin). The original
-    /// prefers this over the built-in images ("No updater found in
-    /// firmware!" is the error when it is absent).
+    /// Extract the firmware-embedded updater partition (entry_type 3).
+    ///
+    /// `offset_in_payload` 是相对 payload 区的偏移(payload 起始于文件
+    /// 0x440,权威格式见 docs/HC_FOTA_FORMAT_HANDOFF.md §4/§5.3:文件偏移
+    /// = 0x440 + offset_in_payload)。此前漏加 0x440,读出的是 ddrinfo
+    /// 内容区(v0.2.28-29 内嵌镜像头 "80 03 02 92" 的来源)。
     #[must_use]
     pub fn embedded_updater(&self) -> Option<Vec<u8>> {
-        for (offset, size, ty) in self.partition_table() {
-            if ty == 3
-                && offset != 0
-                && size != 0
-                && (offset as usize) + (size as usize) <= self.data.len()
+        for e in self.payload_entries() {
+            if e.entry_type == 3
+                && e.offset_in_payload != 0
+                && e.length != 0
             {
-                return Some(
-                    self.data[offset as usize..(offset + size) as usize].to_vec(),
-                );
+                let start = PAYLOAD_BASE + e.offset_in_payload as usize;
+                let end = start + e.length as usize;
+                if end <= self.data.len() {
+                    return Some(self.data[start..end].to_vec());
+                }
             }
         }
         None
     }
+
+    /// Extract the partinfo names blob (entry_type 4, 496 bytes of 16-byte
+    /// name slots) — device-side it is unused; it exists for tooling UI.
+    /// 文件偏移换算同 [`Self::embedded_updater`](+[`PAYLOAD_BASE`])。
+    #[must_use]
+    pub fn partinfo_names(&self) -> Option<Vec<String>> {
+        for e in self.payload_entries() {
+            if e.entry_type == 4 && e.length == 496 {
+                let start = PAYLOAD_BASE + e.offset_in_payload as usize;
+                let end = start + 496;
+                if end <= self.data.len() {
+                    let blob = &self.data[start..end];
+                    return Some(
+                        (0..31)
+                            .map(|i| {
+                                let slot = &blob[i * 16..(i + 1) * 16];
+                                let end = slot.iter().position(|&c| c == 0).unwrap_or(16);
+                                String::from_utf8_lossy(&slot[..end]).to_string()
+                            })
+                            .collect(),
+                    );
+                }
+            }
+        }
+        None
+    }
+}
+
+/// One entry of the payload_header table (packed 32-byte upgrade variant).
+#[derive(Debug, Clone, Copy)]
+pub struct PayloadEntry {
+    pub index: u8,
+    pub dev_type: u8,
+    pub upgrade_enable: u8,
+    pub offset_in_payload: u32,
+    pub length: u32,
+    pub erase_length: u32,
+    pub entry_type: u8,
+    pub offset_in_dev: u32,
 }
 
 /// Locate `[DDRINFO_MAGIC, 0, 0, 0]` as a word-aligned sequence.
@@ -301,29 +358,40 @@ mod tests {
     }
 
     #[test]
-    fn tool_container_partition_table_and_embedded_updater() {
-        // Mirrors the real HCFOTA.bin layout: count at 0x44, 32-byte
-        // records from 0x60, type 3 marks the embedded updater.
-        let mut v = vec![0u8; 0x100];
-        v[0x44..0x48].copy_from_slice(&2u32.to_le_bytes()); // 2 partitions
-        let mut rec0 = [0u8; 32];
-        rec0[4..8].copy_from_slice(&0u32.to_le_bytes()); // offset
-        rec0[8..12].copy_from_slice(&0x60u32.to_le_bytes()); // size
-        rec0[16..20].copy_from_slice(&2u32.to_le_bytes()); // type meta
-        let mut rec1 = [0u8; 32];
-        rec1[4..8].copy_from_slice(&0x60u32.to_le_bytes()); // offset
-        rec1[8..12].copy_from_slice(&0x805a8u32.to_le_bytes()); // size
-        rec1[16..20].copy_from_slice(&3u32.to_le_bytes()); // type updater
-        v[0x60..0x80].copy_from_slice(&rec0);
-        v[0x80..0xa0].copy_from_slice(&rec1);
-        v.resize(0x60 + 0x805a8, 0); // updater bytes end at file end
+    fn tool_container_entries_and_embedded_updater() {
+        // 构造一个 3 条目的权威格式样本:ddrinfo / updater / partinfo
+        let mut v = vec![0u8; 0x440];
+        v[0x44..0x48].copy_from_slice(&3u32.to_le_bytes());
+        let mut mk = |base: usize, idx: u8, et: u8, off: u32, ln: u32| {
+            v[base] = idx;
+            v[base + 2] = 6; // dev none
+            v[base + 4..base + 8].copy_from_slice(&off.to_le_bytes());
+            v[base + 8..base + 12].copy_from_slice(&ln.to_le_bytes());
+            v[base + 16] = et;
+        };
+        mk(0x60, 0, 2, 0x0, 0x3000);          // ddrinfo
+        mk(0x80, 1, 3, 0x3000, 0x805a8);      // updater
+        mk(0xa0, 2, 4, 0x3000 + 0x805a8, 0x1f0); // partinfo
+        v.resize(0x440 + 0x3000 + 0x805a8 + 0x1f0, 0);
+        // partinfo 名字表内容(名字快照,16B 槽位,NUL 终止)——
+        // 文件偏移 = 0x440 + offset_in_payload
+        let pi = 0x440 + 0x3000 + 0x805a8;
+        v[pi..pi + 8].copy_from_slice(b"ddrinfo\0");
+        v[pi + 16..pi + 24].copy_from_slice(b"updater\0");
+        // updater 条目内容首字节做个可辨识标记,验证 +0x440 换算
+        v[0x440 + 0x3000..0x440 + 0x3000 + 4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
 
         let fw = FirmwareImage::new(v);
-        let table = fw.partition_table();
-        assert_eq!(table.len(), 2);
-        assert_eq!(table[1], (0x60, 0x805a8, 3));
+        let entries = fw.payload_entries();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].entry_type, 3);
         let updater = fw.embedded_updater().expect("updater extracted");
         assert_eq!(updater.len(), 0x805a8);
+        // 必须从 0x440+0x3000 起读(此前漏加 0x440 读到 ddrinfo 内容区)
+        assert_eq!(&updater[..4], &[0xAA, 0xBB, 0xCC, 0xDD]);
+        let names = fw.partinfo_names().expect("names");
+        assert_eq!(names[0], "ddrinfo");
+        assert_eq!(names[1], "updater");
     }
 
     #[test]

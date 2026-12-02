@@ -25,7 +25,8 @@ use crate::protocol::{
     DDR_BOOT_FOTA_DST, DDR_BOOT_FW_SIZE, DDR_BOOT_MAGIC, DDR_BOOT_OPTS, DDR_FOTA_FULL,
     DDR_FOTA_HEADER, DDR_FULL_MARGIN, DDR_UPDATER_ADDR, FOTA_HEADER_LEN, MAILBOX_ALIVE_ADDR,
     MAILBOX_ALIVE_MAGIC, MAILBOX_CMD_FINISH, MAILBOX_CMD_PROGRESS, MAILBOX_CMD_START,
-    MAILBOX_CTRL, MAILBOX_DATA, REG_CHIP_ID, REG_GPIO_RESET,
+    MAILBOX_CTRL, MAILBOX_DATA, REG_CHIP_ID, REG_GPIO_RESET, REG_SESSION_MAGIC,
+    SESSION_MAGIC_PROGRAMMER,
 };
 use crate::transport::{Transport, TransportError};
 use crate::updater::builtin_updater;
@@ -36,6 +37,11 @@ const MAILBOX_DATA_WINDOW: usize = 0x100;
 const MAILBOX_CTRL_WINDOW: usize = 0x10;
 /// Default alive-handshake timeout (original: 40 × 250 ms).
 const DEFAULT_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default post-EXEC observation window: the target may stay off the bus
+/// for the whole autonomous NOR programming (~15 MB, tens of seconds).
+const DEFAULT_UPDATER_RETURN_TIMEOUT: Duration = Duration::from_secs(120);
+/// Post-EXEC status log cadence.
+const UPDATER_WAIT_STATUS: Duration = Duration::from_secs(15);
 /// Default control-reply timeout (generous: flashing firmware chunks can
 /// legitimately stall the device for a while).
 const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
@@ -70,6 +76,11 @@ pub enum FlashError {
     /// The updater never reported alive.
     #[error("updater did not become alive within timeout")]
     AliveTimeout,
+    /// EXEC 已发出但目标未在观察窗内回到 USB 会话。full-FOTA-DDR 模式下
+    /// updater 会自主完成烧写(不依赖 host);**不可重试** —— 重跑全流程
+    /// 会再次 EXEC,有打断 NOR 写入的风险。请重启目标核实固件版本。
+    #[error("EXEC 后目标未回到 USB 会话(等待 {0}s);updater 可能已自主完成烧写 —— 请重启目标核实固件版本,不要重复烧写前先确认")]
+    UpdaterNoReturn(u64),
     /// A control-mailbox reply never became ready.
     #[error("device stopped answering the control mailbox")]
     ReplyTimeout,
@@ -104,9 +115,26 @@ pub enum FlashEvent {
     CrcFixed { old: u32, new: u32 },
     /// Whole-FOTA DDR download progress (full mode).
     FotaWriteProgress { written: u32, total: u32 },
-    /// Read-back of the latch register after writing 0xA5 (0xA5=普通存储,
-    /// 0x5A=WinUSB 模式回显;两者都继续,仅诊断意义)。
-    SessionLatchEcho { echo: u8 },
+    /// Watchdog-disable experiment write done (0xB8818504 ← 0).
+    WatchdogDisabled,
+    /// Whole-FOTA DDR download finished successfully (full mode).
+    DownloadFotaDone,
+    /// EXEC issued (the original's "Run Updater").
+    RunUpdater,
+    /// Updater alive handshake succeeded ("Run Updater success").
+    RunUpdaterOk,
+    /// Updater alive handshake failed ("Run Updater fail").
+    RunUpdaterFail,
+    /// Mailbox streaming phase started ("Upgrade on-going").
+    UpgradeOngoing,
+    /// Post-mortem probes after an alive timeout.
+    PostMortem {
+        code_intact: bool,
+        bss_zero: bool,
+        alive_value: u32,
+        code_head: [u8; 16],
+        bss_head: [u8; 16],
+    },
     /// Post-download probe of the boot parameter block.
     BootParamsProbe {
         magic: u32,
@@ -118,6 +146,25 @@ pub enum FlashEvent {
     },
     /// 0xA5 latch written to the session GPIO register.
     SessionLatched,
+    /// 会话标记(0xB8818A00 半字)检查/补写结果:previous = 原低半字,
+    /// written = 是否由 host 补写,final_word = 写后整字读回值
+    /// (updater sys_hcprogrammer_check 的门槛;应形如 0x??A51995)。
+    SessionMagic {
+        previous: u16,
+        written: bool,
+        final_word: u32,
+    },
+    /// EXEC 后观察窗的周期状态(updater 自主烧写期间目标可能不回 USB)。
+    UpdaterWait {
+        elapsed_s: u32,
+        device_present: bool,
+    },
+    /// EXEC 后观察窗的会话标记诊断(0x1995=就绪;0xE66A=updater 会话检查失败标记)。
+    WaitDiag {
+        marker: u16,
+        marker_ok: bool,
+        device_present: bool,
+    },
     /// Sampled read-back verification of the DDR download.
     VerifySlice { offset: u32, bytes: u32, ok: bool },
 }
@@ -135,9 +182,20 @@ pub struct FlashOptions {
     pub skip_reset_gpio: bool,
     /// How long to wait for the updater's alive handshake.
     pub alive_timeout: Duration,
+    /// EXEC 之后的观察窗:目标复位自身 USB 后可能长时间不回到总线
+    /// (updater 自主烧写 NOR,实测数十秒)。窗内轮询 alive/设备回归,
+    /// 超时则报 [`FlashError::UpdaterNoReturn`](不可重试)。
+    pub updater_return_timeout: Duration,
     /// The transport was already latched (0xA5 written) when captured by
     /// the watcher — the original writes it exactly once per session.
     pub session_already_latched: bool,
+    /// 诊断开关:跳过整包 FOTA 下载(仅下载 updater 后直接 EXEC),
+    /// 用于判别"EXEC 失效"还是"大批量写入破坏目标状态"。
+    pub skip_fota_download: bool,
+    /// 诊断开关:EXEC 前写 0xB8818504=0(sfburn.ini AutoRun 同款,疑似看门狗禁用)。
+    pub watchdog_disable: bool,
+    /// updater 来源:"embedded"(固件内嵌,原版默认)或 "builtin"(内置镜像)。
+    pub updater_source: String,
     /// How long to wait for the 0x5A latch echo after writing 0xA5.
     pub latch_timeout: Duration,
     /// How long to wait for each control-mailbox reply before giving up.
@@ -154,8 +212,12 @@ impl Default for FlashOptions {
             external_ddr_script: None,
             skip_reset_gpio: false,
             alive_timeout: DEFAULT_ALIVE_TIMEOUT,
+            updater_return_timeout: DEFAULT_UPDATER_RETURN_TIMEOUT,
             latch_timeout: DEFAULT_LATCH_TIMEOUT,
             session_already_latched: false,
+            skip_fota_download: false,
+            watchdog_disable: false,
+            updater_source: String::from("embedded"),
             reply_timeout: DEFAULT_REPLY_TIMEOUT,
         }
     }
@@ -175,21 +237,42 @@ pub fn flash_fota(
     options: &FlashOptions,
     on_event: &mut dyn FnMut(FlashEvent),
 ) -> Result<(), FlashError> {
-    // 0. 锁存烧录会话:单字节 0xA5 → 0xB8818A02(原版状态机
-    // FUN_00420860 在新会话建立时写入,且每个会话只写一次;成功后写
-    // 0x00 释放同一寄存器)。没有这一步,目标会在枚举窗口超时后引导
-    // 应用固件,EXEC 无效。watcher 捕获时已写过的会话不重复写。
-    // 0xA5 锁存(原版 FUN_00420860 新建记录时写入)。随后读回 1 字节:
-    // 原版在 == 0x5A 时复制 WinUSB 模式字段,否则仅记录 "Connected" 并
-    // 照常继续(0x4204C1 的 else 分支)—— 读回值不是门禁,仅作诊断。
+    // 0. 锁存烧录会话:单字节 0xA5 → 0xB8818A02(原版 FSM 0x420860 到达
+    // 路径写入,空闲重连每次重写;升级窗口内不重写,成功后信箱尾写 0x00
+    // 释放同一寄存器)。没有这一步,目标会在枚举窗口超时后引导应用固件,
+    // EXEC 无效。watcher 捕获时已写过的会话不重复写。
+    // **写后不读回**(v0.2.46 起对齐原版 FSM):原版 FSM 路径无读回;
+    // 枚举器初扫的读回 0x5A 语义 = 丢弃设备(非成功标志);且 RESET 后
+    // 过渡窗口内(~1.05s)的读命令有楔死 ROM IN 通道风险
+    // (docs/latch-mechanism-original.md §9)。
     if !options.session_already_latched {
         transport.write_mem(REG_GPIO_RESET, &[0xA5])?;
     }
+    on_event(FlashEvent::SessionLatched);
+    // 烧录会话标记(0xB8818A00 低半字 == 0x1995):updater 的
+    // sys_hcprogrammer_check 在 main 之前检查,缺失则跳过锁存等待直接
+    // 返回(不阻塞烧写,但 USB 会话行为与原版不同)。原版由 ROM 监视器
+    // 写入。**必须整字读改写**:ROM 监视器可能把短写实现为整字写,
+    // 2 字节补写会清掉 +2 处的 0xA5 锁存 → updater 卡死在锁存等待,
+    // main 永不执行(v0.2.33 真机教训)。写后读回验证。
     {
-        let mut echo = [0u8; 1];
-        transport.read_mem(REG_GPIO_RESET, &mut echo)?;
-        on_event(FlashEvent::SessionLatchEcho { echo: echo[0] });
-        on_event(FlashEvent::SessionLatched);
+        let mut w = [0u8; 4];
+        transport.read_mem(REG_SESSION_MAGIC, &mut w)?;
+        let word = u32::from_le_bytes(w);
+        let previous = (word & 0xFFFF) as u16;
+        let mut final_word = word;
+        if previous != SESSION_MAGIC_PROGRAMMER {
+            final_word = (word & 0xFFFF_0000) | SESSION_MAGIC_PROGRAMMER as u32;
+            transport.write_mem(REG_SESSION_MAGIC, &final_word.to_le_bytes())?;
+            let mut back = [0u8; 4];
+            transport.read_mem(REG_SESSION_MAGIC, &mut back)?;
+            final_word = u32::from_le_bytes(back);
+        }
+        on_event(FlashEvent::SessionMagic {
+            previous,
+            written: previous != SESSION_MAGIC_PROGRAMMER,
+            final_word,
+        });
     }
 
     // 1. chip identification
@@ -236,22 +319,22 @@ pub fn flash_fota(
         transport.write_mem(DDR_FOTA_HEADER, firmware.header()?)?;
     }
     transport.write_mem(DDR_BOOT_FLAG, &0u32.to_le_bytes())?;
-    // 原版默认源 = 固件内嵌 updater(解析器提取,无日志路径;+0x2C2C),
-    // 与固件配套。无内嵌分区时回退内置镜像。
-    let updater_owned = firmware.embedded_updater();
-    let updater: &[u8] = match &updater_owned {
-        Some(v) => v,
-        None => builtin_updater(chip),
-    };
+    // ★ 实机 DDR 快照证实:原版下载的是内置 hc16xx 镜像(dump-updater 与
+    // builtin blob 逐字节 0 差异),而非固件内嵌分区 —— 内嵌分区首字节
+    // (80 03 02 92)与裸加载镜像不同,疑似压缩/包装格式,CPU 跳进去执行
+    // 的是垃圾(死后探针:代码区=内嵌镜像头、BSS 未清零、alive 永不出现)。
+    // 内嵌分区的解包格式逆向完成前,一律使用内置镜像。
+    let updater = builtin_updater(chip);
     transport.write_mem(DDR_UPDATER_ADDR, updater)?;
     on_event(FlashEvent::UpdaterWritten { bytes: updater.len() });
     on_event(FlashEvent::FotaMode { full });
 
+    on_event(FlashEvent::DownloadFotaDone);
     // 4b. Download FOTA (the original's vtable +0x20 / `FUN_0041b560`):
     // when the device DDR holds the whole image, stream it to 0xA0400000.
     // In header-only mode the updater pulls the payload through the
-    // mailbox during the wait phase instead.
-    if full {
+    // mailbox during the wait phase instead. skip_fota_download 为诊断开关。
+    if full && !options.skip_fota_download {
         const SLICE: usize = 0x40000; // 256 KiB per progress step
         let total = firmware.size() as u32;
         let image = firmware.as_bytes();
@@ -338,27 +421,116 @@ pub fn flash_fota(
         }
     }
 
-    // 5. run the updater and wait for the alive handshake
+    on_event(FlashEvent::DownloadFotaDone);
+    // 4d. 可选:看门狗禁用实验(sfburn.ini AutoRun 在运行 updater 前写
+    // 0xB8818504=0;若目标看门狗会在 EXEC 后复位 CPU,这一步能救活)
+    if options.watchdog_disable {
+        transport.write_mem(0xB881_8504, &0u32.to_le_bytes())?;
+        on_event(FlashEvent::WatchdogDisabled);
+    }
+
+    // 5. Run Updater(vtable+0x24):EXEC + 观察窗
+    //
+    // EXEC 后目标复位自身 USB 并可能长时间不回到总线 —— full-FOTA-DDR
+    // 模式下 updater 自主完成 NOR 烧写,不依赖 host(v0.2.32 真机:断电
+    // 后固件已更新)。因此:目标在位时按原 alive 节奏等握手;目标离线时
+    // 转入观察窗(默认 120s),周期报告状态;窗末目标仍未回归则报
+    // UpdaterNoReturn(不可重试 —— 重跑全流程会再次 EXEC,可能打断
+    // NOR 写入)。
+    on_event(FlashEvent::RunUpdater);
     transport.exec(DDR_UPDATER_ADDR)?;
-    let deadline = Instant::now() + options.alive_timeout;
-    let alive = loop {
+    let started = Instant::now();
+    let alive_deadline = started + options.alive_timeout;
+    let observe_deadline = started + options.updater_return_timeout;
+    let mut alive = false;
+    // 循环体首读必然先赋值(loop 至少执行一次),故不设初值
+    let mut device_seen;
+    let mut next_status = started + UPDATER_WAIT_STATUS;
+    loop {
         let mut b = [0u8; 4];
-        transport.read_mem(MAILBOX_ALIVE_ADDR, &mut b)?;
-        if u32::from_le_bytes(b) == MAILBOX_ALIVE_MAGIC {
-            break true;
+        match transport.read_mem(MAILBOX_ALIVE_ADDR, &mut b) {
+            Ok(_) => {
+                device_seen = true;
+                if u32::from_le_bytes(b) == MAILBOX_ALIVE_MAGIC {
+                    alive = true;
+                    break;
+                }
+            }
+            Err(_) => device_seen = false,
         }
-        if Instant::now() >= deadline {
-            break false;
+        let now = Instant::now();
+        if device_seen && now >= alive_deadline {
+            break;
         }
-        thread::sleep(ALIVE_POLL);
-    };
+        if now >= observe_deadline {
+            break;
+        }
+        if now >= next_status {
+            // 会话标记诊断:updater 的 sys_hcprogrammer_check 在超时路径会把
+            // 0xB8818A00 低半字改写为 0xE66A(会话检查失败)。EXEC 后若它从
+            // 0x1995 变回 0xE66A = updater 的会话检查再次失败 —— 直接指认
+            // "锁存/标记链路仍差一环"。
+            let mut m = [0u8; 2];
+            let (marker, marker_ok) = match transport.read_mem(REG_SESSION_MAGIC, &mut m) {
+                Ok(_) => (u16::from_le_bytes(m), true),
+                Err(_) => (0, false),
+            };
+            on_event(FlashEvent::UpdaterWait {
+                elapsed_s: started.elapsed().as_secs() as u32,
+                device_present: device_seen,
+            });
+            on_event(FlashEvent::WaitDiag {
+                marker,
+                marker_ok,
+                device_present: device_seen,
+            });
+            next_status = now + UPDATER_WAIT_STATUS;
+        }
+        thread::sleep(if device_seen { ALIVE_POLL } else { Duration::from_secs(1) });
+    }
     if !alive {
+        if !device_seen {
+            on_event(FlashEvent::RunUpdaterFail);
+            return Err(FlashError::UpdaterNoReturn(
+                started.elapsed().as_secs(),
+            ));
+        }
+        // 死后探针(目标在位但 alive 未出现):判断 CPU 是否执行过任何指令
+        // 1) updater 代码区头 64B(若 CPU 跑过且自修改,会变)
+        // 2) BSS 区头 64B(crt0 会清零 .bss;未执行则保持下载时的 DDR 内容)
+        // 3) alive 地址当前值
+        let mut code = [0u8; 0x40];
+        let _ = transport.read_mem(DDR_UPDATER_ADDR, &mut code);
+        let mut bss = [0u8; 0x40];
+        let bss_addr = DDR_UPDATER_ADDR + 0x805a8;
+        let _ = transport.read_mem(bss_addr, &mut bss);
+        let mut alive_now = [0u8; 4];
+        let _ = transport.read_mem(MAILBOX_ALIVE_ADDR, &mut alive_now);
+        let expect_code = &updater[..0x40.min(updater.len())];
+        let code_same = code.as_slice() == expect_code;
+        let bss_zero = bss.iter().all(|&b| b == 0);
+        on_event(FlashEvent::PostMortem {
+            code_intact: code_same,
+            bss_zero,
+            alive_value: u32::from_le_bytes(alive_now),
+            code_head: code[..16].try_into().expect("64 bytes"),
+            bss_head: bss[..16].try_into().expect("64 bytes"),
+        });
+        on_event(FlashEvent::RunUpdaterFail);
         return Err(FlashError::AliveTimeout);
     }
-    on_event(FlashEvent::UpdaterAlive);
+    on_event(FlashEvent::RunUpdaterOk);
 
-    // 6. mailbox streaming loop
-    send_ctrl(transport, MAILBOX_CMD_START)?;
+    // 6. mailbox streaming loop(原版日志的 "Upgrade on-going")
+    on_event(FlashEvent::UpgradeOngoing);
+    // USBPcap 对照(原版整包直写会话):EXEC→alive 之后原版只发 PROGRESS
+    // (0x1001)轮询与 FINISH(0x1002),**从不发 START(0x1000)** ——
+    // 整包已在 DDR,updater 自主推进。START 仅 header-only 模式(信箱
+    // 拉流)使用。
+    if !full {
+        send_ctrl(transport, MAILBOX_CMD_START)?;
+    }
+    let mut high_rounds = 0u32;
     loop {
         // Serve pending chunk requests first.
         let mut window = [0u8; MAILBOX_DATA_WINDOW];
@@ -374,8 +546,25 @@ pub fn flash_fota(
         // Progress query.
         send_ctrl(transport, MAILBOX_CMD_PROGRESS)?;
         let percent = i32::from_le_bytes(poll_ctrl(transport, options)?.to_le_bytes());
-        if percent >= 99 {
-            // Finish and verify.
+        // FINISH 时机 = 进度 == 100(原版 FUN_0041b5b0 逐字对照)。99% 时
+        // 最后几个 NOR 块仍在编程/校验,提前问"完成了吗"只会得到 -1
+        // (v0.2.42 真机:98% → FINISH → 0xffffffff)。防卡死保险:连续
+        // 100 轮 ≥99(≈11s)仍未到 100,强发 FINISH 探测真实状态。
+        if percent >= 100 {
+            send_ctrl(transport, MAILBOX_CMD_FINISH)?;
+            let code = i32::from_le_bytes(poll_ctrl(transport, options)?.to_le_bytes());
+            on_event(FlashEvent::Finished { code });
+            if code == 0 {
+                if !options.skip_reset_gpio {
+                    transport.write_mem(REG_GPIO_RESET, &[0])?;
+                }
+                return Ok(());
+            }
+            return Err(FlashError::DeviceResult(describe_result(code), code));
+        }
+        high_rounds = if percent >= 99 { high_rounds + 1 } else { 0 };
+        let force_finish = high_rounds >= 100;
+        if force_finish {
             send_ctrl(transport, MAILBOX_CMD_FINISH)?;
             let code = i32::from_le_bytes(poll_ctrl(transport, options)?.to_le_bytes());
             on_event(FlashEvent::Finished { code });

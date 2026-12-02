@@ -29,6 +29,18 @@ pub const REG_BANK2: u32 = 0xB883_E000;
 pub const REG_BANK3: u32 = 0xB880_1800;
 /// GPIO register written with `0` after a successful upgrade (reset/release).
 pub const REG_GPIO_RESET: u32 = 0xB881_8A02;
+/// 烧录会话标记寄存器(半字,与 [`REG_GPIO_RESET`] 同一 32 位 GPIO 组的
+/// 低 16 位;字节通道相互独立)。
+///
+/// 设备端 updater 的 `sys_hcprogrammer_check`(ELF 0x8000dbf4)读
+/// 半字 @0xB8818A00 并要求 == `SESSION_MAGIC_PROGRAMMER`(0x1995),
+/// 否则直接返回、不进入升级会话(EXEC 后所有读挂起)。原版流程中该
+/// 标记由 ROM 监视器在建立烧录会话时写入;BOOT+RESET 强制进入的
+/// USB 模式 ROM 并不写它 —— host 在 EXEC 前补写(先读后写,已存在
+/// 则跳过)。
+pub const REG_SESSION_MAGIC: u32 = 0xB881_8A00;
+/// `sys_hcprogrammer_check` 要求的会话标记值。
+pub const SESSION_MAGIC_PROGRAMMER: u16 = 0x1995;
 
 /// Updater load address and execution entry in device DDR.
 pub const DDR_UPDATER_ADDR: u32 = 0xA000_1000;

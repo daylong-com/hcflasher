@@ -79,6 +79,17 @@ pub(crate) fn header(magic: u32, addr: u32, len: u32) -> [u8; USB_CMD_HEADER_LEN
     b
 }
 
+/// EXEC 命令的 16 字节帧(两条传输路径共用,字节布局只有这一处定义)。
+///
+/// 布局与读/写命令不同:入口地址在 +4(addr 槽),+8(len 槽)为 0
+/// (原版 `FUN_00421150` 的栈帧 `{0x1993C0C1, entry, 0, 0}`,USBPcap
+/// 帧 94557:`c1c09319 001000a0 00000000 00000000`)。之前 Windows 路径
+/// 曾把 entry 放进 len 槽 → 目标读到跳转地址 0,EXEC 被静默忽略,
+/// v0.2.16-v0.2.30 所有真机失败均由此而来。
+pub(crate) fn exec_frame(entry: u32) -> [u8; USB_CMD_HEADER_LEN] {
+    header(CMD_EXEC_MAGIC, entry, 0)
+}
+
 /// One attachable HCProgrammer dongle.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceInfo {
@@ -460,17 +471,17 @@ impl Transport for UsbTransport {
         Ok(())
     }
 
-    // NOTE: EXEC 的 wire 布局与读/写不同 —— 入口地址在 +4(addr 字段),
-    // +8(len)为 0。原版 FUN_00421150 的栈布局:{0x1993C0C1, entry, 0, 0}。
-    // 之前错把 entry 放进 +8,dongle 读到跳转地址 0,CPU 从不启动。
+    // NOTE: EXEC 布局经 exec_frame() 统一(入口在 +4),布局论证与教训
+    // 见 exec_frame 文档。UsbTransport(libusb)与 win_driver 的
+    // DriverTransport 共用同一构造器,杜绝两条路径布局漂移。
     fn exec(&mut self, entry: u32) -> Result<(), TransportError> {
-        self.write_raw(&header(CMD_EXEC_MAGIC, entry, 0))
+        self.write_raw(&exec_frame(entry))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{header, is_dongle, MockTransport, Transport, TransportError, USB_CMD_HEADER_LEN};
+    use super::{exec_frame, header, is_dongle, MockTransport, Transport, TransportError, USB_CMD_HEADER_LEN};
     use crate::protocol::{CMD_EXEC_MAGIC, CMD_READ_MAGIC, CMD_WRITE_MAGIC};
 
     #[test]
@@ -499,6 +510,22 @@ mod tests {
             assert_eq!(&h[8..12], &len.to_le_bytes());
             assert!(h[12..].iter().all(|&x| x == 0));
         }
+    }
+
+    #[test]
+    fn exec_frame_matches_original_capture() {
+        // USBPcap 原版成功会话帧 94557 的逐字节对照:
+        // c1c09319 001000a0 00000000 00000000
+        let f = exec_frame(0xA000_1000);
+        assert_eq!(
+            f,
+            [
+                0xC1, 0xC0, 0x93, 0x19, // CMD_EXEC_MAGIC (LE)
+                0x00, 0x10, 0x00, 0xA0, // entry @ +4
+                0x00, 0x00, 0x00, 0x00, // len 槽 = 0
+                0x00, 0x00, 0x00, 0x00,
+            ]
+        );
     }
 
     #[test]

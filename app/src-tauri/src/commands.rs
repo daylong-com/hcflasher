@@ -108,47 +108,47 @@ pub fn spawn_watcher(app: AppHandle) {
     // 注意:失败本身不做永久拉黑 —— 目标处理 0xA5 锁存约需 1 秒
     // (期间枚举可能消失再回来),必须每轮重试。
     let mut warned: HashSet<String> = HashSet::new();
-    let mut tick: u64 = 0;
+    // 锁存策略(v0.2.46,对齐原版 FSM 语义,完整证据见
+    // docs/latch-mechanism-original.md):原版 = WM_DEVICECHANGE 到达即
+    // CreateFileW + 单笔写 0xA5,无门控、无延迟、无读回,写后彻底静默;
+    // "CPU 保持等待"由设备端寄存器粘滞自持。RESET 后首次枚举的 ~1.05s
+    // ROM 阶段过渡是正常流程(锁存拦不住,寄存器跨过渡持久),迭代 2
+    // 锁住即永久自持 —— 梯子跟随 = 消失逐出 + 重枚举重锁,天然覆盖。
+    // 关键教训:v0.2.38 的 +300ms 回显读落在过渡窗口内楔死 ROM IN 通道
+    // (v0.2.38 抓包 dev 54 全周期零 OUT、IN 挂 4.5s),v0.2.46 起移除。
     std::thread::spawn(move || loop {
-        tick += 1;
         let state: State<'_, JobRegistry> = app.state();
         // 会话互斥:烧写进行中的设备绝不开第二个句柄
         let active = state.active.lock().expect("active lock").clone();
-        // 死句柄逐出:每 8 个 tick(~2s)对已持有句柄做一次廉价健康检查,
-        // 失败即逐出 —— dongle 重枚举后下一轮能重新捕获(复刻原版
-        // "打开 → 掉线 → 重开" 的收敛循环)。
-        if tick % 8 == 0 {
+        // 快路径:只扫 SetupDi/注册表(不走 rusb,保证 100ms 节奏)
+        let scan = hcflasher_core::win_driver::list_driver_devices();
+        let present: std::collections::HashSet<String> =
+            scan.iter().filter_map(|d| d.path.clone()).collect();
+        // 死句柄逐出(纯在线检查):设备从枚举消失即刻逐出(对齐原版 FSM
+        // 移除路径关句柄),重枚举即重新捕获 + 重写 0xA5(原版空闲重连
+        // 每次都重锁,见 docs/latch-mechanism-original.md §6)。
+        {
             let mut held = state.held.lock().expect("held lock");
             let dead: Vec<String> = held
                 .keys()
-                .filter(|k| !active.contains(*k))
+                .filter(|k| !active.contains(*k) && !present.contains(*k))
                 .cloned()
                 .collect();
             for k in dead {
-                let Some(t) = held.remove(&k) else { continue };
-                let mut t = t;
-                let mut id = [0u8; 4];
-                match t.read_mem(hcflasher_core::protocol::REG_CHIP_ID, &mut id) {
-                    Ok(_) => {
-                        held.insert(k, t); // 仍活着,放回
-                    }
-                    Err(e) => {
-                        let _ = app.emit(
-                            "flash://event",
-                            FlashEventPayload::new(
-                                &k,
-                                "evicted",
-                                format!("持有句柄已失效,逐出待重新捕获: {e}"),
-                                None,
-                                LogLevel::Warn,
-                            ),
-                        );
-                    }
-                }
+                held.remove(&k);
+                let _ = app.emit(
+                    "flash://event",
+                    FlashEventPayload::new(
+                        &k,
+                        "evicted",
+                        "设备已从枚举中消失,逐出待重新捕获(梯子迭代)".to_string(),
+                        None,
+                        LogLevel::Warn,
+                    ),
+                );
             }
         }
-        // 快路径:只扫 SetupDi/注册表(不走 rusb,保证 250ms 节奏)
-        for d in hcflasher_core::win_driver::list_driver_devices() {
+        'device: for d in scan {
             let Some(symlink) = d.path else { continue };
             if active.contains(&symlink) {
                 continue;
@@ -160,46 +160,39 @@ pub fn spawn_watcher(app: AppHandle) {
             }
             match hcflasher_core::win_driver::DriverTransport::open(&symlink) {
                 Ok(mut t) => {
-                    // 会话建立:写 0xA5 锁存(原版新建记录时写入;读回值仅
-                    // 诊断,0x5A=WinUSB 分支,非门禁)。写失败(设备刚离开)
-                    // 才丢弃句柄。
-                    let latch_msg = match t
-                        .write_mem(hcflasher_core::protocol::REG_GPIO_RESET, &[0xA5])
+                    // 会话建立(原版 FSM 语义):单笔写 0xA5 → 持有,写后
+                    // 彻底静默(无门控、无回显;过渡窗口内读命令有楔死
+                    // ROM IN 通道风险,见 docs/latch-mechanism-original.md §9)。
+                    if let Err(e) =
+                        t.write_mem(hcflasher_core::protocol::REG_GPIO_RESET, &[0xA5])
                     {
-                        Ok(()) => {
-                            let mut echo = [0u8; 1];
-                            let _ = t.read_mem(hcflasher_core::protocol::REG_GPIO_RESET, &mut echo);
-                            warned.remove(&symlink);
-                            held.insert(symlink.clone(), Box::new(t));
+                        if warned.insert(symlink.clone()) {
                             let _ = app.emit(
-                                "device://held",
+                                "flash://event",
                                 FlashEventPayload::new(
                                     &symlink,
-                                    "held",
-                                    format!(
-                                        "发现厂商驱动设备,0xA5 锁存 ✓(回显 0x{:02X}),句柄已持有",
-                                        echo[0]
-                                    ),
+                                    "hold-failed",
+                                    format!("0xA5 锁存写入失败: {e}(设备可能已离开,持续重试)"),
                                     None,
-                                    LogLevel::Ok,
+                                    LogLevel::Warn,
                                 ),
                             );
-                            continue;
                         }
-                        Err(e) => format!("0xA5 锁存失败(设备可能已离开,持续重试): {e}"),
-                    };
-                    if warned.insert(symlink.clone()) {
-                        let _ = app.emit(
-                            "flash://event",
-                            FlashEventPayload::new(
-                                &symlink,
-                                "hold-failed",
-                                latch_msg,
-                                None,
-                                LogLevel::Warn,
-                            ),
-                        );
+                        continue 'device;
                     }
+                    warned.remove(&symlink);
+                    held.insert(symlink.clone(), Box::new(t));
+                    let _ = app.emit(
+                        "device://held",
+                        FlashEventPayload::new(
+                            &symlink,
+                            "held",
+                            "发现厂商驱动设备,0xA5 锁存,句柄已持有(无门控无回显,写后静默)"
+                                .to_string(),
+                            None,
+                            LogLevel::Ok,
+                        ),
+                    );
                 }
                 Err(e) => {
                     // 每实例只警告一次,之后静默重试
@@ -276,12 +269,53 @@ impl FlashEventPayload {
                 None,
                 LogLevel::Info,
             ),
-            FlashEvent::SessionLatchEcho { echo } => Self::new(
+            FlashEvent::WatchdogDisabled => Self::new(
                 device,
-                "latch",
-                format!("0xA5 锁存回显 0x{echo:02X}(0x5A=WinUSB 模式)"),
+                "watchdog",
+                String::from("看门狗禁用实验: 0xB8818504 ← 0 已写入"),
                 None,
-                LogLevel::Debug,
+                LogLevel::Warn,
+            ),
+            FlashEvent::SessionMagic { previous, written, final_word } => Self::new(
+                device,
+                "session",
+                if *written {
+                    format!(
+                        "会话标记 0xB8818A00 原值 0x{previous:04X} ≠ 0x1995 → host 整字补写,读回 0x{final_word:08X}(应含 A5 锁存字节)"
+                    )
+                } else {
+                    format!("会话标记 0xB8818A00 = 0x{final_word:08X} ✓(ROM 已写 0x1995,无需补)")
+                },
+                None,
+                if *written { LogLevel::Warn } else { LogLevel::Info },
+            ),
+            FlashEvent::UpdaterWait { elapsed_s, device_present } => Self::new(
+                device,
+                "run",
+                if *device_present {
+                    format!("EXEC 已发出,目标在位但 alive 未出现(等待中,已 {elapsed_s}s)")
+                } else {
+                    format!(
+                        "EXEC 已发出,目标未回到 USB 会话 —— updater 自主烧写 NOR 中(请勿断电,已 {elapsed_s}s)"
+                    )
+                },
+                None,
+                LogLevel::Info,
+            ),
+            FlashEvent::WaitDiag { marker, marker_ok, device_present: _ } => Self::new(
+                device,
+                "run",
+                if !marker_ok {
+                    "EXEC 后诊断:会话标记读取失败".to_string()
+                } else if *marker == 0x1995 {
+                    "EXEC 后诊断:会话标记 0x1995 ✓(updater 会话检查应通过)".to_string()
+                } else if *marker == 0xE66A {
+                    "EXEC 后诊断:会话标记 = 0xE66A ✗(updater 会话检查已超时失败 —— 锁存/标记链路仍差一环)".to_string()
+                } else {
+                    format!("EXEC 后诊断:会话标记 = 0x{marker:04X}(非常规值)")
+                },
+                None,
+                if *marker_ok && *marker == 0x1995 { LogLevel::Info } else { LogLevel::Warn },
             ),
             FlashEvent::BootParamsProbe { magic, dst, opts, flag, fw_size, ok } => Self::new(
                 device,
@@ -292,6 +326,57 @@ impl FlashEventPayload {
                 ),
                 None,
                 if *ok { LogLevel::Ok } else { LogLevel::Err },
+            ),
+            FlashEvent::DownloadFotaDone => Self::new(
+                device,
+                "fota",
+                String::from("Download FOTA success"),
+                None,
+                LogLevel::Ok,
+            ),
+            FlashEvent::RunUpdater => Self::new(
+                device,
+                "run",
+                String::from("Run Updater(EXEC → 0xA0001000,等待存活握手)"),
+                None,
+                LogLevel::Info,
+            ),
+            FlashEvent::RunUpdaterOk => Self::new(
+                device,
+                "run",
+                String::from("Run Updater success · alive = 0xEEEEAAAA"),
+                None,
+                LogLevel::Ok,
+            ),
+            FlashEvent::PostMortem { code_intact, bss_zero, alive_value, code_head, bss_head } => {
+                let hexs = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+                Self::new(
+                    device,
+                    "postmortem",
+                    format!(
+                        "死后探针: 代码区{} BSS{} alive=0x{alive_value:08x} · 代码头 {} · BSS头 {}",
+                        if *code_intact { "完好" } else { "被修改" },
+                        if *bss_zero { "已清零(CPU 跑过 crt0)" } else { "未清零(CPU 未执行)" },
+                        hexs(code_head),
+                        hexs(bss_head)
+                    ),
+                    None,
+                    LogLevel::Err,
+                )
+            }
+            FlashEvent::RunUpdaterFail => Self::new(
+                device,
+                "run",
+                String::from("Run Updater fail · 存活握手超时"),
+                None,
+                LogLevel::Err,
+            ),
+            FlashEvent::UpgradeOngoing => Self::new(
+                device,
+                "run",
+                String::from("Upgrade on-going(信箱流式传输开始)"),
+                None,
+                LogLevel::Info,
             ),
             FlashEvent::SessionLatched => Self::new(
                 device,
@@ -612,7 +697,40 @@ pub fn flash_device(
     if data.len() < 0x40 {
         return Err("固件文件太小(不足 0x40 字节头)".into());
     }
+    // 旁路实验配置:<固件名>.hcflasher.json(可选)
+    // { "skip_fota_download": true, "updater_source": "builtin", "boot_opts": "0xAAAA5555" }
+    let sidecar = PathBuf::from(&firmware_path).with_extension("hcflasher.json");
+    let mut skip_fota = false;
+    let mut watchdog_disable = false;
+    let mut updater_source = String::from("embedded");
+    let mut boot_opts_str = String::new();
+    if let Ok(txt) = std::fs::read_to_string(&sidecar)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt)
+    {
+        skip_fota = v.get("skip_fota_download").and_then(|x| x.as_bool()).unwrap_or(false);
+        watchdog_disable = v.get("watchdog_disable").and_then(|x| x.as_bool()).unwrap_or(false);
+        updater_source = v.get("updater_source").and_then(|x| x.as_str()).unwrap_or("embedded").to_string();
+        boot_opts_str = v.get("boot_opts").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+        let _ = app.emit(
+            "flash://event",
+            FlashEventPayload::new(
+                &key,
+                "config",
+                format!("旁路配置已加载: skip_fota={skip_fota} updater={updater_source}"),
+                None,
+                LogLevel::Warn,
+            ),
+        );
+    }
     let job_key = key.clone();
+    let cfg_skip_fota = skip_fota;
+    let cfg_watchdog = watchdog_disable;
+    let cfg_updater_source = updater_source.clone();
+    let cfg_boot_opts = if boot_opts_str.is_empty() {
+        None
+    } else {
+        u32::from_str_radix(boot_opts_str.trim_start_matches("0x"), 16).ok()
+    };
     state
         .active
         .lock()
@@ -641,27 +759,55 @@ pub fn flash_device(
                     was_held = true;
                     t
                 }
-                None => match open_device(&device_id) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let hint = if e.to_string().contains("not supported") {
-                            " (提示: 请使用设备列表里\"厂商驱动\"类型的条目)"
-                        } else {
-                            ""
-                        };
-                        let _ = app.emit(
-                            "flash://event",
-                            FlashEventPayload::new(
-                                &job_key,
-                                "failed",
-                                format!("打开设备失败: {e}{hint}"),
-                                None,
-                                LogLevel::Err,
-                            ),
-                        );
-                        break;
+                None => {
+                    // 重试轮次(attempt>1)= 前一轮烧写中传输中断:目标正在
+                    // 重枚举(原版抓包 ~1s),轮询等待回归而不是立即放弃;
+                    // 首轮打开失败则维持原语义(设备本来就不在)。
+                    let deadline = (attempt > 1).then(|| {
+                        std::time::Instant::now() + std::time::Duration::from_secs(10)
+                    });
+                    let mut opened = None;
+                    let mut last_err = None;
+                    loop {
+                        match open_device(&device_id) {
+                            Ok(t) => {
+                                opened = Some(t);
+                                break;
+                            }
+                            Err(e) => {
+                                last_err = Some(e);
+                                match deadline {
+                                    Some(d) if std::time::Instant::now() < d => {
+                                        std::thread::sleep(std::time::Duration::from_millis(250));
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        }
                     }
-                },
+                    match opened {
+                        Some(t) => t,
+                        None => {
+                            let e = last_err.expect("at least one open attempt");
+                            let hint = if e.to_string().contains("not supported") {
+                                " (提示: 请使用设备列表里\"厂商驱动\"类型的条目)"
+                            } else {
+                                ""
+                            };
+                            let _ = app.emit(
+                                "flash://event",
+                                FlashEventPayload::new(
+                                    &job_key,
+                                    "failed",
+                                    format!("打开设备失败: {e}{hint}"),
+                                    None,
+                                    LogLevel::Err,
+                                ),
+                            );
+                            break;
+                        }
+                    }
+                }
             };
             let mut image = FirmwareImage::new(data.clone());
             let app2 = app.clone();
@@ -672,6 +818,10 @@ pub fn flash_device(
             let options = FlashOptions {
                 // watcher 捕获时已写 0xA5:会话内不重复锁存(原版每会话一次)
                 session_already_latched: was_held,
+                skip_fota_download: cfg_skip_fota,
+                watchdog_disable: cfg_watchdog,
+                boot_opts: cfg_boot_opts.unwrap_or(hcflasher_core::protocol::BOOT_OPTS_USB),
+                updater_source: cfg_updater_source.clone(),
                 ..FlashOptions::default()
             };
             let result = flash_fota(transport.as_mut(), &mut image, &options, &mut on_event);
