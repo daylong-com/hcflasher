@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use serde::Serialize;
@@ -287,7 +287,7 @@ impl FlashEventPayload {
                     format!("会话标记 0xB8818A00 = 0x{final_word:08X} ✓(ROM 已写 0x1995,无需补)")
                 },
                 None,
-                if *written { LogLevel::Warn } else { LogLevel::Info },
+                if *written { LogLevel::Warn } else { LogLevel::Debug },
             ),
             FlashEvent::UpdaterWait { elapsed_s, device_present } => Self::new(
                 device,
@@ -315,7 +315,7 @@ impl FlashEventPayload {
                     format!("EXEC 后诊断:会话标记 = 0x{marker:04X}(非常规值)")
                 },
                 None,
-                if *marker_ok && *marker == 0x1995 { LogLevel::Info } else { LogLevel::Warn },
+                if *marker_ok && *marker == 0x1995 { LogLevel::Debug } else { LogLevel::Warn },
             ),
             FlashEvent::BootParamsProbe { magic, dst, opts, flag, fw_size, ok } => Self::new(
                 device,
@@ -325,7 +325,7 @@ impl FlashEventPayload {
                     if *ok { "✓" } else { "✗ 已破坏" }
                 ),
                 None,
-                if *ok { LogLevel::Ok } else { LogLevel::Err },
+                if *ok { LogLevel::Debug } else { LogLevel::Err },
             ),
             FlashEvent::DownloadFotaDone => Self::new(
                 device,
@@ -429,7 +429,7 @@ impl FlashEventPayload {
                 "progress",
                 format!("进度 {percent}% (设备端回报)"),
                 Some(*percent),
-                LogLevel::Info,
+                LogLevel::Debug,
             ),
             FlashEvent::ChunkServed { offset, bytes, dst, crc } => Self::new(
                 device,
@@ -446,7 +446,7 @@ impl FlashEventPayload {
                     "fotawrite",
                     format!("整包 FOTA 直写 DDR: {written:#010x}/{total:#010x} 字节"),
                     Some(percent as u8),
-                    LogLevel::Info,
+                    LogLevel::Debug,
                 )
             }
             FlashEvent::VerifySlice { offset, bytes, ok } => Self::new(
@@ -458,7 +458,7 @@ impl FlashEventPayload {
                     format!("写入校验 ✗ @ {offset:#010x}")
                 },
                 None,
-                if *ok { LogLevel::Ok } else { LogLevel::Err },
+                if *ok { LogLevel::Debug } else { LogLevel::Err },
             ),
             FlashEvent::Finished { code } => {
                 if *code == 0 {
@@ -667,6 +667,69 @@ pub fn export_log(path: String, content: String) -> Result<String, String> {
     Ok(path)
 }
 
+/// Resolved path of the on-disk full log: `hcflasher.log` next to the exe
+/// (portable-friendly, easy to find); falls back to the app-data directory
+/// when the exe directory is not writable.
+static LOG_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+fn resolve_log_file_path() -> PathBuf {
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+        let p = dir.join("hcflasher.log");
+        if std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+            .is_ok()
+        {
+            return p;
+        }
+    }
+    let base = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join("hcflasher");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("hcflasher.log")
+}
+
+/// Resolved on-disk log path, so the UI can tell the user where logs land.
+#[tauri::command]
+pub fn log_file_path() -> String {
+    LOG_FILE_PATH
+        .get_or_init(resolve_log_file_path)
+        .display()
+        .to_string()
+}
+
+/// Append one preformatted log line to `hcflasher.log`. The file records
+/// **all** levels (independent of the UI filter); rotates to `.old` at 16 MiB.
+/// Append-per-call (no long-lived handle): resilient to the user deleting or
+/// swapping the file while the app runs.
+#[tauri::command]
+pub fn append_log_file(text: String) -> Result<String, String> {
+    const ROTATE_LIMIT: u64 = 16 * 1024 * 1024;
+    let path = LOG_FILE_PATH.get_or_init(resolve_log_file_path);
+    if let Ok(meta) = std::fs::metadata(path.as_path())
+        && meta.len() > ROTATE_LIMIT
+    {
+        let old = path.with_extension("log.old");
+        let _ = std::fs::remove_file(&old);
+        let _ = std::fs::rename(path.as_path(), &old);
+    }
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path.as_path())
+        .map_err(|e| format!("打开日志文件失败({}): {e}", path.display()))?;
+    writeln!(f, "{text}").map_err(|e| format!("写入日志文件失败: {e}"))?;
+    Ok(path.display().to_string())
+}
+
 /// Start flashing `firmware_path` on the dongle identified by
 /// `kind` (`driver` | `libusb`) + `id` (as returned by `list_devices`).
 ///
@@ -809,6 +872,19 @@ pub fn flash_device(
                     }
                 }
             };
+            let _ = app.emit(
+                "flash://event",
+                FlashEventPayload::new(
+                    &job_key,
+                    "flash",
+                    format!(
+                        "开始烧写 · 第 {attempt}/{MAX_ATTEMPTS} 轮{}",
+                        if was_held { "(复用 watcher 已持会话)" } else { "(新开 USB 会话)" }
+                    ),
+                    None,
+                    LogLevel::Info,
+                ),
+            );
             let mut image = FirmwareImage::new(data.clone());
             let app2 = app.clone();
             let job_key2 = job_key.clone();
@@ -892,6 +968,8 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         firmware_size,
         firmware_info,
         export_log,
+        log_file_path,
+        append_log_file,
         run_diag,
         snapshot_ddr,
         flash_device,

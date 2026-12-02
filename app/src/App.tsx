@@ -105,7 +105,8 @@ export function App() {
   const [progress, setProgress] = useState<Map<string, number>>(new Map());
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [deviceFilter, setDeviceFilter] = useState<string>("all");
-  const [levelFilter, setLevelFilter] = useState<"all" | "info" | "warn">("all");
+  // 默认"信息"级:调试级(diag/probe/verify 等)默认隐藏,选"调试(全部)"可见
+  const [levelFilter, setLevelFilter] = useState<"all" | "info" | "warn">("info");
   const [autoScroll, setAutoScroll] = useState<boolean>(true);
   const [copied, setCopied] = useState<boolean>(false);
   const [dragOver, setDragOver] = useState<boolean>(false);
@@ -114,14 +115,33 @@ export function App() {
 
   const appendLog = useCallback((line: LogLine) => {
     setLogs((prev) => [...prev.slice(-2000), line]);
+    // 全量落盘:文件记录全部级别,不受 UI 过滤影响(非关键路径,失败静默)
+    void invoke("append_log_file", {
+      text: `[${line.time}] [${line.source}] [${LEVEL_TAG[line.level]}] ${line.message}`,
+    }).catch(() => undefined);
   }, []);
 
-  // 启动日志:程序版本(排在日志最前)
+  // 启动日志:程序版本 + 日志文件位置(排在日志最前)
   useEffect(() => {
     getVersion()
       .then((v) => {
         setAppVersion(v);
-        appendLog({ time: now(), source: "app", level: "info", message: `HCFlasher v${v} 启动` });
+        appendLog({
+          time: now(),
+          source: "app",
+          level: "info",
+          message: `HCFlasher v${v} 启动(${fmtTime(Date.now() / 1000)})`,
+        });
+        invoke<string>("log_file_path")
+          .then((p) =>
+            appendLog({
+              time: now(),
+              source: "app",
+              level: "dbg",
+              message: `日志文件: ${p}(全部级别落盘,16MB 轮转)`,
+            }),
+          )
+          .catch(() => undefined);
       })
       .catch(() => setAppVersion("dev"));
   }, [appendLog]);
@@ -572,7 +592,7 @@ export function App() {
                 value={levelFilter}
                 onChange={(e) => setLevelFilter(e.target.value as "all" | "info" | "warn")}
               >
-                <option value="all">级别: 全部</option>
+                <option value="all">级别: 调试(全部)</option>
                 <option value="info">级别: 信息+</option>
                 <option value="warn">级别: 警告+</option>
               </select>
