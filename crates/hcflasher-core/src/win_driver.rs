@@ -594,8 +594,8 @@ impl Transport for DriverTransport {
 }
 
 /// Enumerate dongles bound to the vendor driver (SetupDi primary, registry
-/// fallback). The symlink doubles as the
-/// [`crate::transport::DeviceId::DriverPath`] identity for reopening.
+/// fallback). The symlink doubles as the [`crate::transport::DeviceId`]
+/// identity for reopening.
 pub fn list_driver_devices() -> Vec<DeviceInfo> {
     let mut seen = std::collections::HashSet::new();
     let mut paths = setupdi_scan();
@@ -612,11 +612,8 @@ pub fn list_driver_devices() -> Vec<DeviceInfo> {
     }
     uniq.into_iter()
         .map(|symlink| DeviceInfo {
-            bus: 0,
-            address: 0,
+            symlink,
             serial: None,
-            source: crate::transport::DeviceSource::Driver,
-            path: Some(symlink),
         })
         .collect()
 }

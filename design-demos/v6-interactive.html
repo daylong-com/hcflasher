@@ -1,0 +1,933 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>HCFlasher v0.3.0 — V6 可交互原型</title>
+<style>
+  :root{
+    --bg:#17191C; --ink:#E4E6EA; --ink-2:#9BA0A8; --ink-3:#5F646D;
+    --line:#26292E; --line-2:#33373E;
+    --orange:#FF6B35; --orange-dim:rgba(255,107,53,.14);
+    --green:#58C08A; --red:#E5655E;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{background:var(--bg);color:var(--ink);
+    font:14px/1.55 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+    display:flex;flex-direction:column;align-items:center;padding:30px}
+  .bench{width:1120px;height:570px;border:1px solid var(--line);border-radius:14px;
+    background:linear-gradient(180deg,#1B1E22,#15171A);
+    box-shadow:0 30px 70px rgba(0,0,0,.45);position:relative;overflow:hidden;
+    padding:0 24px;display:flex;flex-direction:column}
+  .bench.maxi{width:1920px;height:1080px}
+  .top{display:flex;align-items:center;gap:16px;padding:15px 0 13px;border-bottom:1px solid var(--line)}
+  .top .name{font-weight:700;font-size:17px}
+  .top .name small{color:var(--ink-3);font-weight:400;font-size:12px;margin-left:10px}
+  .statsbar{margin-left:auto;display:flex;align-items:baseline;gap:18px;font-size:13px;color:var(--ink-2)}
+  .statsbar .it b{font-family:"Cascadia Mono",Consolas,monospace;font-size:15px;font-weight:700;
+    margin-right:6px;cursor:pointer;border-bottom:1px dotted var(--ink-3);padding-bottom:1px}
+  .statsbar .it b:hover{color:var(--orange);border-color:var(--orange)}
+  .statsbar .it.g b{color:var(--green)} .statsbar .it.r b{color:var(--red)}
+  .statsbar .it.o b{color:var(--orange);border-bottom:none;cursor:default}
+  .statsbar .edit-input{width:52px;background:transparent;border:none;border-bottom:1.5px solid var(--orange);
+    color:var(--orange);font:650 14px "Cascadia Mono",Consolas,monospace;text-align:center;padding:0;outline:none}
+  .statsbar .reset{border:1px solid var(--line);border-radius:99px;padding:3px 13px;font-size:11.5px;
+    color:var(--ink-3);cursor:pointer}
+  .statsbar .reset:hover{color:var(--ink-2);border-color:var(--ink-3)}
+  .cols{display:grid;column-gap:22px;padding:14px 0 14px;align-items:start;flex:1;min-height:0}
+  .devcol{align-self:stretch;min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-width:thin;scrollbar-color:var(--line-2) transparent}
+  /* 侧列固定宽(maxi 类切换尺寸):minmax 弹性区间实测会先涨满上限、
+     挤压中央列(展开态固件卡片曾被挤到 248),弃用 */
+  .g-close{grid-template-columns:280px minmax(360px,1fr) 315px 36px}
+  .g-open{grid-template-columns:280px minmax(360px,1fr) 280px 36px}
+  /* 最大化:侧列加宽一档;展开 = 面板独立成第 5 列(固件不移中,芯片常驻) */
+  /* 最大化(H 固件地图):左 = 固件巨卡(NOR 内存图)+ 设备工位行;右竖栏 = 执行;
+     日志横贯底部。分区控制直接发生在内存图上 */
+  .bench.maxi .cols{grid-template-columns:minmax(0,1fr) 470px;grid-template-rows:minmax(0,1fr);
+    column-gap:26px}
+  .bench.maxi .tabstrip{display:none}
+  .bench.maxi .pipe{display:none}
+  .bench.maxi .devcol{grid-column:1;grid-row:1;display:flex;flex-direction:column}
+  .bench.maxi .stage{grid-column:2;grid-row:1;display:block;overflow-y:auto;scrollbar-width:thin;
+    border-left:1px solid var(--line);padding:2px 0 2px 26px}
+  .fwmap-card{border:1px solid var(--line);border-radius:10px;background:#1E2126;
+    padding:14px 18px 16px;display:flex;flex-direction:column;flex:1;min-height:0}
+  .fwmap-hd{display:flex;align-items:center;gap:14px}
+  .fwmap-hd .fw-icon{width:38px;height:38px;font-size:18px}
+  .fwmap-hd b{font-size:15px;font-weight:650}
+  .fwmap-hd .fmeta{margin-left:auto;display:flex;gap:18px;font:12px "Cascadia Mono",Consolas,monospace;color:var(--ink-2)}
+  .fwmap-hd .fmeta b{font-size:12px;color:var(--ink);font-weight:600}
+  .normap{display:flex;height:110px;border-radius:6px;overflow:hidden;border:1px solid var(--line-2);
+    margin:14px 0 4px}
+  .nseg{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    min-width:70px;cursor:pointer;overflow:hidden;user-select:none}
+  .nseg .nsn{font:700 13.5px "Segoe UI","Microsoft YaHei",sans-serif;color:#10241A;white-space:nowrap}
+  .nseg .nss{font:600 11px "Cascadia Mono",Consolas,monospace;color:rgba(16,36,26,.75);white-space:nowrap}
+  .nseg.skip{background:repeating-linear-gradient(45deg,#2A2D33 0 6px,#1C1F24 6px 12px)!important}
+  .nseg.skip .nsn{color:var(--ink-3);text-decoration:line-through}
+  .nseg.skip .nss{color:var(--ink-3)}
+  .nseg:not(.skip):hover{filter:brightness(1.12)}
+  .map-legend{display:flex;align-items:center;gap:16px;font-size:11px;color:var(--ink-3);margin-bottom:12px}
+  .map-legend .sw2{width:14px;height:14px;border-radius:3px;flex:none}
+  .bench.maxi .ws-row{display:grid;grid-template-columns:repeat(2,1fr);flex:1;
+    align-content:start;gap:14px;margin-top:14px;min-height:0;overflow-y:auto;scrollbar-width:thin}
+  .wscard{border:1px solid var(--line);border-radius:10px;background:#1E2126;
+    padding:10px 14px 12px;cursor:pointer;height:72px;overflow:hidden}
+  .wscard.sel{border-color:var(--orange);box-shadow:0 0 0 1px var(--orange-dim)}
+  .bench.maxi .wscard.empty{height:72px}
+  .wscard .ws-h{display:flex;align-items:baseline;gap:12px}
+  .wscard .ws-h .nm{font-weight:650;font-size:14px}
+  .wscard .ws-h .st{font-size:12px;color:var(--ink-2);white-space:nowrap}
+  .wscard .ws-h .st i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px}
+  .wscard .ws-h .st.busy{color:var(--orange);font-weight:600}.wscard .ws-h .st.busy i{background:var(--orange)}
+  .wscard .ws-h .st.ready{color:var(--green)}.wscard .ws-h .st.ready i{background:var(--green)}
+  .wscard .ws-h .st.done{color:var(--green)}.wscard .ws-h .st.done i{background:var(--green)}
+  .wscard .ws-h .st.fail{color:var(--red)}.wscard .ws-h .st.fail i{background:var(--red)}
+  .wscard .ws-h .ws-sn{margin-left:auto;font:11px "Cascadia Mono",Consolas,monospace;color:var(--ink-3)}
+  .wscard .ws-f{display:flex;align-items:center;gap:12px;margin-top:8px}
+  .wscard .ws-f .bar{flex:1;height:4px;border-radius:99px;background:var(--line);overflow:hidden}
+  .wscard .ws-f .bar i{display:block;height:100%;background:var(--orange);border-radius:99px}
+  .wscard .ws-f .pct2{font:650 12px "Cascadia Mono",monospace;color:var(--orange)}
+  .wscard .ws-f .ws-ph{font-size:11.5px;color:var(--ink-3);white-space:nowrap}
+  .wscard.empty{border-style:dashed;background:transparent;cursor:default;
+    display:flex;flex-direction:column;justify-content:center;height:72px}
+  .wscard.empty .ws-h .nm{color:var(--ink-3)}
+  .wscard.empty .ws-empty{font-size:11.5px;color:var(--ink-3);margin-top:6px;line-height:1.6}
+  .excol .ex-hd{font-size:11px;letter-spacing:.2em;color:var(--ink-3);margin-bottom:12px}
+  .excol .pct{display:flex;align-items:baseline;gap:12px;margin:4px 0 0}
+  .excol .pct b{font:800 80px/1 "Cascadia Mono",Consolas,monospace;color:var(--orange);letter-spacing:-.02em}
+  .excol .pct b.idle{color:var(--ink-3)}
+  .excol .pct span{font-size:15px;color:var(--ink-2)}
+  .steps{display:flex;flex-direction:column;margin-top:20px}
+  .step{display:flex;align-items:center;gap:11px;padding:5px 0;position:relative}
+  .step .si{width:24px;height:24px;border-radius:50%;border:1.5px solid var(--ink-3);
+    display:flex;align-items:center;justify-content:center;flex:none;
+    font:700 11.5px "Cascadia Mono",monospace;color:var(--ink-3);background:var(--bg);z-index:1}
+  .step::before{content:"";position:absolute;left:12px;top:-16px;height:16px;width:1.5px;background:var(--line-2)}
+  .step:first-child::before{display:none}
+  .step.done .si{background:var(--green);border-color:var(--green);color:#10241A}
+  .step.done::before{background:var(--green)}
+  .step.now .si{background:var(--orange);border-color:var(--orange);color:#1A0E06;box-shadow:0 0 10px rgba(255,107,53,.5)}
+  .step.now::before{background:var(--orange)}
+  .step .sn{font-size:13px;color:var(--ink-3)}
+  .step.done .sn{color:var(--ink-2)}
+  .step.now .sn{color:var(--orange);font-weight:700}
+  .step .sp{margin-left:auto;font:650 12px "Cascadia Mono",monospace;color:var(--ink-3)}
+  .step.now .sp{color:var(--orange)}
+  .excol .rstats{display:flex;gap:24px;margin-top:20px;padding-top:14px;border-top:1px solid var(--line)}
+  .excol .rstats .it b{font:800 22px/1 "Cascadia Mono",monospace}
+  .excol .rstats .it.g b{color:var(--green)} .excol .rstats .it.r b{color:var(--red)}
+  .excol .rstats .it span{font-size:11px;color:var(--ink-3);margin-left:5px}
+  .bench.maxi .logdrawer{position:static;flex:none;height:300px;box-shadow:none;
+    display:flex;flex-direction:column}
+  /* 最大化:设备列内容上下分布(列表在上,提示钉底),消灭大片底部空洞;
+     固件列同理(信息在上,上次烧写钉底) */
+  .sec-t{font-size:11px;letter-spacing:.2em;color:var(--ink-3);margin-bottom:10px;
+    display:flex;justify-content:space-between;align-items:baseline}
+  .sec-t .hint{letter-spacing:0;font-size:11px;color:var(--ink-3);cursor:default}
+  .sec-t .mini{letter-spacing:0;font-size:11px;color:var(--orange);cursor:pointer;border:1px solid var(--line-2);
+    border-radius:99px;padding:2px 10px}
+  .sec-t .mini:hover{border-color:var(--orange)}
+  .dev{padding:11px 2px 9px;border-top:1px solid var(--line);cursor:pointer;position:relative}
+  .dev:first-of-type{border-top:none}
+  .dev.sel{background:linear-gradient(90deg,var(--orange-dim),transparent 70%);
+    margin:0 -10px;padding-left:10px;padding-right:10px;border-radius:4px;border-top-color:transparent}
+  .dev .row1{display:flex;align-items:baseline;gap:10px}
+  .dev .nm{font-weight:650;font-size:14.5px}
+  .dev .st{margin-left:auto;font-size:12px;color:var(--ink-2)}
+  .dev .st i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px}
+  .dev .st.busy{color:var(--orange);font-weight:600}
+  .dev .st.busy i{background:var(--orange);box-shadow:0 0 8px rgba(255,107,53,.7);animation:pulse 1.4s infinite}
+  .dev .st.ready{color:var(--green)} .dev .st.ready i{background:var(--green)}
+  .dev .st.done{color:var(--green)} .dev .st.done i{background:var(--green)}
+  .dev .st.fail{color:var(--red)} .dev .st.fail i{background:var(--red)}
+  @keyframes pulse{50%{opacity:.4}}
+  .dev .row2{display:flex;align-items:center;gap:10px;margin-top:8px}
+  .dev .bar{flex:1;height:5px;border-radius:99px;background:var(--line);overflow:hidden}
+  .dev .bar i{display:block;height:100%;background:var(--orange);border-radius:99px;transition:width .3s}
+  .dev .bar i.full{background:var(--green)}
+  .dev .pct{font:650 12.5px "Cascadia Mono",Consolas,monospace;color:var(--orange)}
+  .dev .sub{margin-top:7px;font-size:11.5px;color:var(--ink-3)}
+  .dev .sub .cd{color:var(--orange);font-weight:600}
+  /* 设备详情行:仅最大化显示(利用空闲高度展示事件流信息) */
+  .dev .det{margin-top:5px;font:11px/1.6 "Cascadia Mono",Consolas,monospace;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .dev .det b{color:var(--ink-2);font-weight:600}
+  .auto-hint{margin-top:14px;font-size:11.5px;color:var(--ink-3);padding:10px 12px;
+    border:1px dashed var(--line);border-radius:6px;line-height:1.8}
+  .auto-hint b{color:var(--ink-2);font-weight:600}
+  .stage{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:flex-end}
+  /* stage 撑满中央列高:收起态芯片贴底(与设备列内容底对齐),展开态固件居中 */
+  .cols>.stage{align-self:stretch}
+  /* 展开态(默认窗口)中央是固件卡片:垂直居中,不再顶格 */
+  .stage.fw-mode{justify-content:flex-start}
+  .stage-main{display:flex;flex-direction:column;align-items:center;width:100%}
+  /* 芯片流式缩放:默认窗口 ~325(每侧 ~24 边距);最大化固定 560 */
+  .stage svg{width:min(calc(100% - 48px),560px);height:auto;flex:none}
+  /* 最大化:整簇垂直居中(align-self 才作用于 grid 轨道内)+ 芯片/读数放大 +
+     会话信息区(仅收起态,数据来自设备事件流) */
+  .stage .pct{display:flex;align-items:baseline;gap:10px;margin-top:-8px}
+  .stage .pct b{font-family:"Cascadia Mono",Consolas,monospace;font-size:58px;font-weight:800;
+    color:var(--orange);line-height:1;letter-spacing:-.02em}
+  .stage .pct b.idle{color:var(--ink-3)}
+  .stage .pct span{color:var(--ink-2);font-size:14px}
+  .go-top{display:flex;align-items:center;gap:9px;padding:9px 20px;border-radius:4px;cursor:pointer;
+    background:var(--orange);color:#1A0E06;border:1px solid var(--orange);flex:none;
+    font:800 14px "Segoe UI","Microsoft YaHei",sans-serif;letter-spacing:.12em}
+  .go-top:hover{filter:brightness(1.1)}
+  .go-top small{font-weight:600;font-size:11px;letter-spacing:.02em;color:rgba(26,14,6,.62)}
+  .go-top:disabled{background:var(--line);border-color:var(--line);color:var(--ink-3);cursor:not-allowed}
+  .go-top:disabled small{color:var(--ink-3)}
+  .vsep{width:1px;height:22px;background:var(--line-2);margin:0 20px;flex:none}
+  .devcard{background:#1E2126;border:1px solid var(--line);border-radius:10px;padding:4px 12px}
+  .fw-col{display:flex;flex-direction:column}
+  .fw-btn{width:100%;padding:13px;border-radius:6px;cursor:pointer;
+    border:1.5px solid var(--line);background:#1E2126;color:var(--ink);
+    text-align:left;display:flex;align-items:center;gap:12px;margin-bottom:6px}
+  .fw-btn:hover{border-color:var(--orange)}
+  .fw-icon{width:34px;height:34px;border-radius:6px;background:var(--orange-dim);
+    display:flex;align-items:center;justify-content:center;flex:none;color:var(--orange);font-size:16px}
+  .fw-info{flex:1;min-width:0}
+  .fw-info b{display:block;font-size:14px;font-weight:650}
+  .fw-info span{font-size:12px;color:var(--ink-2)}
+  .kv{display:flex;align-items:baseline;justify-content:space-between;gap:16px;
+    padding:8.5px 0;border-bottom:1px solid var(--line);font-size:13.5px}
+  .kv span{color:var(--ink-3);font-size:12.5px}
+  .kv b{font-weight:600;text-align:right}
+  .kv b.g{color:var(--green)}
+  /* 上次烧写小结(最大化时的固件列附加内容) */
+  .last-flash{margin-top:14px}
+  .last-flash .lf-t{font-size:11px;letter-spacing:.2em;color:var(--ink-3);margin-bottom:4px}
+  .panel{padding:0 0 0 2px}
+  @keyframes fadein{from{opacity:.4;transform:translateX(6px)}}
+  .ctl{display:flex;align-items:center;gap:11px;padding:10px 0;border-top:1px solid var(--line)}
+  .ctl:first-of-type{border-top:none}
+  .ctl .t{flex:1}
+  .ctl .t b{display:block;font-weight:600;font-size:13.5px}
+  .ctl .t small{color:var(--ink-3);font-size:11.5px}
+  .sw{position:relative;width:38px;height:21px;border-radius:99px;background:var(--line);border:none;cursor:pointer;flex:none}
+  .sw::after{content:"";position:absolute;top:2px;left:2.5px;width:16px;height:16px;border-radius:50%;background:var(--ink-3);transition:.15s}
+  .sw.on{background:var(--orange-dim)}
+  .sw.on::after{left:19px;background:var(--orange)}
+  .num{width:40px;background:transparent;border:none;border-bottom:1.5px solid var(--ink-3);
+    color:var(--orange);font:650 14px "Cascadia Mono",Consolas,monospace;text-align:center;padding:0;outline:none}
+  .panel .foot-hint{font-size:11px;color:var(--ink-3);padding:12px 0 6px;border-top:1px solid var(--line)}
+  .pz{border-top:1px solid var(--line)}
+  .prow{display:flex;align-items:center;gap:11px;padding:8px 0;border-bottom:1px dashed var(--line);font-size:13px;cursor:pointer}
+  .prow:last-child{border-bottom:none}
+  .cb{width:16px;height:16px;border:1.6px solid var(--ink-3);border-radius:3px;flex:none;position:relative}
+  .cb.on{background:var(--orange);border-color:var(--orange)}
+  .cb.on::after{content:"✓";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+    font:700 11px/1 "Cascadia Mono",monospace;color:#1A0E06}
+  .prow .nm{font-weight:600}
+  .prow .sz{margin-left:auto;color:var(--ink-3);font-family:"Cascadia Mono",Consolas,monospace;font-size:11.5px}
+  .pz.off .prow{opacity:.42;pointer-events:none}
+  .tabstrip{display:flex;flex-direction:column;gap:6px;padding-top:6px;align-self:start}
+  .vtab{
+    writing-mode:vertical-rl;padding:14px 9px;font-size:12px;letter-spacing:.3em;
+    color:var(--ink-3);cursor:pointer;position:relative;
+  }
+  .vtab:hover{color:var(--ink-2)}
+  .vtab.on{color:var(--orange);font-weight:700}
+  .vtab.on::before{content:"";position:absolute;left:0;top:0;bottom:0;width:2px;
+    background:var(--orange);border-radius:2px}
+  .pipe{display:flex;align-items:center;padding:16px 0 12px;border-top:1px solid var(--line);margin-top:0;
+    position:relative;z-index:1}
+  .node{display:flex;flex-direction:column;align-items:center;gap:7px;min-width:60px}
+  .node .bx{width:26px;height:18px;border-radius:3px;border:1.5px solid var(--ink-3)}
+  .node.done .bx{background:var(--green);border-color:var(--green)}
+  .node.now .bx{background:var(--orange);border-color:var(--orange);box-shadow:0 0 12px rgba(255,107,53,.5)}
+  .node span{font-size:11px;color:var(--ink-3);white-space:nowrap}
+  .node.done span{color:var(--ink-2)}
+  .node.now span{color:var(--orange);font-weight:700}
+  .seg{flex:1;height:1.5px;background:var(--line);margin:0 4px 18px}
+  .seg.done{background:var(--green)}
+  .foot{display:flex;align-items:center;gap:13px;border-top:1px solid var(--line);
+    padding:12px 0 15px;font-family:"Cascadia Mono",Consolas,monospace;font-size:11.5px;cursor:pointer;
+    position:relative;z-index:1}
+  .foot .lv{color:var(--green)}
+  .foot .tx{flex:1;color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .foot .more{color:var(--ink-3);border:1px solid var(--line);border-radius:4px;padding:3px 11px}
+  .logdrawer{position:absolute;left:0;right:0;bottom:0;z-index:30;background:#12151A;
+    border-top:1px solid var(--line-2);box-shadow:0 -24px 60px rgba(0,0,0,.55);
+    padding:10px 24px 12px;display:flex;flex-direction:column;
+    font-family:"Cascadia Mono",Consolas,monospace;font-size:11.5px}
+  /* 最大化(高≥720):日志从叠加抽屉变布局内常驻底栏,不可折叠,foot 细条隐藏 */
+  .bench.maxi .foot{display:none}
+  .bench.maxi .logdrawer{position:static;flex:none;height:260px;box-shadow:none;
+    display:flex;flex-direction:column}
+  .bench.maxi .logdrawer .hd{flex:none}
+  .bench.maxi .lg-scroll{max-height:none;flex:1;min-height:0}
+  .noanim *{animation:none!important;transition:none!important}
+  .logdrawer .hd{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+    padding-bottom:8px;margin-bottom:6px;border-bottom:1px solid var(--line);
+    font-family:"Segoe UI","Microsoft YaHei",sans-serif;font-size:12px}
+  .logdrawer .hd .tt{color:var(--ink-3);font-size:11px;letter-spacing:.2em}
+  .logdrawer .hd select{background:#1E2126;border:1px solid var(--line);color:var(--ink-2);
+    border-radius:4px;padding:2px 6px;font-size:11.5px;outline:none}
+  .logdrawer .hd .chip-t{border:1px solid var(--line-2);border-radius:99px;padding:2px 10px;
+    font-size:11px;color:var(--ink-3);cursor:pointer}
+  .logdrawer .hd .chip-t.on{color:var(--orange);border-color:var(--orange)}
+  .logdrawer .hd .bt{color:var(--ink-2);border:1px solid var(--line);border-radius:4px;
+    padding:2px 10px;font-size:11px;cursor:pointer}
+  .logdrawer .hd .bt:hover{color:var(--ink);border-color:var(--line-2)}
+  .logdrawer .hd .sp{flex:1}
+  .lg-scroll{max-height:150px;overflow-y:auto}
+  .logdrawer .ln{padding:2.5px 0;color:var(--ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .logdrawer .ln .t{color:var(--ink-3)}
+  .logdrawer .ln .lt{color:var(--ink-3)}
+  .logdrawer .ln.ok .m{color:var(--green)} .logdrawer .ln.err .m{color:var(--red)}
+  .logdrawer .ln.warn .m{color:var(--orange)}
+  .tip{width:1120px;font-size:12px;color:var(--ink-3);line-height:1.9;margin:10px 0 0}
+  .tip b{color:var(--ink-2)}
+</style>
+</head>
+<body>
+<div class="bench" id="bench">
+  <div class="top">
+    <div class="name">HCFlasher <small>v0.3.0 · 可交互原型</small></div>
+    <div class="statsbar" id="statsbar"></div>
+    <span class="vsep"></span>
+    <button class="go-top" id="go-top" data-act="flash" title="作用于全部已就绪设备">开始烧写<small>—</small></button>
+  </div>
+  <div class="cols" id="cols"></div>
+  <div class="pipe" id="pipe"></div>
+  <div class="logdrawer" id="logdrawer" style="display:none"></div>
+  <div class="foot" id="foot" data-act="toggle-log"></div>
+</div>
+<p class="tip">
+  <b>画布:</b>默认窗口 1120×570(高度由内容反推,无底部死间隔)· 点
+  <span class="mini" id="size-btn" data-act="size" style="font-size:12px;color:var(--orange);cursor:pointer;
+    border:1px solid var(--line-2);border-radius:99px;padding:2px 12px;letter-spacing:0">模拟最大化 1920×1080</span>
+  看自适应 — <b>最大化 = 固件地图</b>(评审选定):固件巨卡为中心,分区 = 按容量成比例的 NOR 内存图,
+  分区控制直接发生在地图上(点击段勾选,跳过段斜纹)· 下带设备工位卡 ·
+  右竖栏 = 执行(88px 读数 + 竖向七阶段步进)+ **右下角烧录行为控制**(自动烧录/复位/禁止连接,即时生效)·
+  分区控制总开关在内存图旁 · 统计仅顶栏一处(不重复)· 日志横贯底部 300px ·
+  TAB 消失 · 默认窗口布局不受影响 ·<br>
+  <b>可交互:</b>右缘垂直 TAB 点击展开/切换/收起(再点当前 TAB 收起)· 开关与分区勾选即点即生效 ·
+  <b>开始烧写</b>会真实模拟整条流程(设备行进度 → 管线推进 → FINISH → 统计/自动复位/禁止再连行为)·
+  「+ 模拟接入设备」验证自动烧录倒计时 · 统计数字点击可直接修正,「重置」清零 · 底部日志行点击展开完整日志。
+</p>
+
+<script>
+"use strict";
+/* ───────── 状态 ───────── */
+const PHASES = [
+  {label:"建立会话",   until:8},
+  {label:"初始化内存", until:15},
+  {label:"写入烧录程序",until:23},
+  {label:"写入固件",   until:72},
+  {label:"启动烧录程序",until:80},
+  {label:"烧写闪存",   until:99},
+  {label:"完成",       until:100},
+];
+const PARTS = [
+  {key:"boot",         name:"boot",         size:"192 KiB"},
+  {key:"eromfs",       name:"eromfs",       size:"460 KiB"},
+  {key:"firmware",     name:"firmware",     size:"7.5 MiB"},
+  {key:"user_data",    name:"user_data",    size:"6.3 MiB"},
+  {key:"persistentmem",name:"persistentmem",size:"8 KiB"},
+];
+const initial = () => ({
+  devices:[
+    {id:1,name:"烧录器 #1",state:"busy",progress:62,sub:""},
+    {id:2,name:"烧录器 #2",state:"ready",progress:0,readySince:Date.now(),sub:""},
+  ],
+  selected:1, nextId:3,
+  stats:{ok:5,fail:1},
+  tab:null,                     // null | 'behavior' | 'part'
+  maxi:false,                   // 模拟最大化(1120×630 ↔ 1920×1080)
+  logOpen:false,
+  cfg:{auto:true,delay:3,reset:true,forbid:true,partCtrl:false,
+       parts:{boot:true,eromfs:true,firmware:true,user_data:false,persistentmem:true}},
+  logFilter:{dev:"all",level:"all"}, logAuto:true,
+  logs:[],
+});
+let S = initial();
+let editStat = null;            // 'ok' | 'fail' | 'total' 编辑中
+// 无头截图验证用:#open / #part / #log / #maxi / #noanim 直接进入对应状态
+// (组合 hash 如 #open#noanim 也支持,统一用 includes 匹配)
+if(location.hash.includes("open")) S.tab="behavior";
+if(location.hash.includes("part")) S.tab="part";
+if(location.hash.includes("maxi")) S.maxi=true;
+if(location.hash.includes("log")) S.logOpen=true;
+// 布局测量模式:#measure —— 关键元素 boundingRect 输出到左上角覆盖层(截图可读)
+// 注意:须在首次 render() 之后同步执行,否则 headless 截图早于定时器拿不到
+function __measure(){
+  const sels = [".bench",".top",".cols",".devcol",".devcard",".dev",".auto-hint",
+    ".stage",".stage-main",".stage svg",".stage .pct",".info-blk",".fw-col",".fw-btn",
+    ".kv",".panel",".ctl",".tabstrip",".pipe",".foot",".logdrawer",".lg-scroll"];
+  const lines = sels.map(s=>{
+    const el = document.querySelector(s);
+    if(!el) return `${s}: —`;
+    const r = el.getBoundingClientRect();
+    return `${s}: ${Math.round(r.width)}x${Math.round(r.height)} y=${Math.round(r.top)} x=${Math.round(r.left)} bottom=${Math.round(r.bottom)}`;
+  });
+  const devcol = document.querySelector(".devcol");
+  const pipe = document.querySelector(".pipe");
+  const lastInDev = devcol && devcol.lastElementChild;
+  let gap = "—";
+  if(lastInDev && pipe){
+    gap = Math.round(pipe.getBoundingClientRect().top - lastInDev.getBoundingClientRect().bottom);
+  }
+  const ov = document.createElement("pre");
+  ov.style.cssText = "position:fixed;top:0;left:0;z-index:9999;background:rgba(0,0,0,.85);color:#7CFC7C;font:11px/1.5 Consolas,monospace;padding:8px 10px;margin:0;pointer-events:none";
+  const wr = document.querySelector(".ws-row");
+  let wrInfo = "—";
+  if(wr){
+    const rc = wr.querySelector(".wscard:not(.empty)");
+    const re = wr.querySelector(".wscard.empty");
+    wrInfo = `ws-row clientH=${wr.clientHeight} scrollH=${wr.scrollHeight}`
+      + ` real=${rc?rc.offsetHeight:"—"} empty=${re?re.offsetHeight:"—"}`
+      + ` phN=${wr.querySelectorAll(".wscard.empty").length}`;
+  }
+  ov.textContent = "== MEASURE ==\n" + lines.join("\n")
+    + `\ndevcol底部→pipe间距: ${gap}`
+    + `\n${wrInfo}`
+    + `\ndocScroll: ${document.documentElement.scrollWidth}x${document.documentElement.scrollHeight}`;
+  document.body.appendChild(ov);
+}
+if(location.hash.includes("noanim"))
+  document.documentElement.classList.add("noanim");
+
+const now = () => {
+  const d = new Date(), p=(n,w=2)=>String(n).padStart(w,"0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(),3)}`;
+};
+function log(msg, cls, dev){
+  S.logs.push({t:now(), msg, cls:cls||"info", dev:dev||"app"});
+  if(S.logs.length>200) S.logs.splice(0,S.logs.length-200);
+  if(window.__logWin && !window.__logWin.closed && window.__logWin.__refresh) window.__logWin.__refresh();
+}
+const LVN = {ok:"成功",info:"信息",warn:"警告",err:"失败"};
+const logFilt = () => S.logs.filter(l =>
+  (S.logFilter.dev==="all" || l.dev===S.logFilter.dev) &&
+  (S.logFilter.level==="all" || (l.cls||"info")===S.logFilter.level));
+const logText = () => logFilt().map(l =>
+  `[${l.t}] [${LVN[l.cls||"info"]}] [${l.dev||"app"}] ${l.msg}`).join("\n");
+function fallbackCopy(txt, done){
+  const ta = document.createElement("textarea"); ta.value = txt;
+  document.body.appendChild(ta); ta.select();
+  try{ document.execCommand("copy"); done(); }catch(e){}
+  ta.remove();
+}
+function popoutLog(){
+  const w = window.open("", "hcflasher-log", "width=780,height=560");
+  if(!w){ log("独立窗口被浏览器拦截","err","app"); render(); return; }
+  window.__logWin = w;
+  w.document.write(`<!DOCTYPE html><html><head><title>HCFlasher 运行日志</title><style>
+    body{background:#12151A;color:#9BA0A8;font:12px/1.6 Consolas,monospace;padding:14px;margin:0}
+    h1{font:600 13px "Segoe UI",sans-serif;color:#E4E6EA;margin:0 0 10px}
+    .ln{padding:2px 0;white-space:nowrap}.t,.lt{color:#5F646D}
+    .ok .m{color:#58C08A}.err .m{color:#E5655E}.warn .m{color:#E8A33D}</style></head>
+    <body><h1>HCFlasher 运行日志 · 独立窗口(实时)</h1><div id="lg"></div></body></html>`);
+  w.document.close();
+  w.__refresh = ()=>{
+    const el = w.document.getElementById("lg"); if(!el) return;
+    el.innerHTML = S.logs.map(l=>`<div class="ln ${l.cls||""}"><span class="lt">[${LVN[l.cls||"info"]}]</span> <span class="t">${l.t}</span> · <span class="m">${l.msg}</span></div>`).join("") || "暂无日志";
+    w.scrollTo(0, w.document.body.scrollHeight);
+  };
+  w.__refresh();
+  log("日志已在独立窗口打开(实时同步)","ok","app");
+}
+const sel = () => S.devices.find(d=>d.id===S.selected) || null;
+
+const phaseOf = p => PHASES.find(ph=>p<ph.until) || PHASES[PHASES.length-1];
+const fmtStats = () => {
+  const {ok,fail} = S.stats, total = ok+fail;
+  return {ok,fail,total,rate: total? (ok*100/total).toFixed(1)+"%":"—"};
+};
+/* 会话信息 kv(最大化收起态中央,数据来自设备事件流;原型为 mock,
+   芯片 ID/DDR/CRC 为真机 v2.0.2 treadmill 固件实测值,会话状态随设备状态派生) */
+const sessionInfo = d => {
+  const st = !d ? "—"
+    : d.state==="busy" ? "烧写中 · updater 运行"
+    : d.state==="done" ? "已释放 · 复位重启中"
+    : d.state==="fail" ? "失败 · 会话保持"
+    : "已锁存 · updater 存活";
+  return `<div class="sec-t">会话信息 <span class="hint">来自设备事件流</span></div>
+    <div class="kv"><span>芯片 ID</span><b>0x1600af01 · HC16xx</b></div>
+    <div class="kv"><span>DDR 容量</span><b>128 MiB</b></div>
+    <div class="kv"><span>固件 CRC</span><b class="g">0x78386100 ✓</b></div>
+    <div class="kv"><span>会话标记</span><b>0x1995 ✓ 已写入</b></div>
+    <div class="kv"><span>updater</span><b class="g">存活 0xEEEEAAAA</b></div>
+    <div class="kv" style="border-bottom:none"><span>会话状态</span><b>${st}</b></div>`;
+};
+
+/* ───────── 渲染 ───────── */
+function render(){
+  // 画布状态(默认 / 模拟最大化)
+  document.getElementById("bench").classList.toggle("maxi", !!S.maxi);
+  const sb = document.getElementById("size-btn");
+  if(sb) sb.textContent = S.maxi ? "还原 1120×570" : "模拟最大化 1920×1080";
+  // 统计条
+  const st = fmtStats();
+  const statCell = (key,val,cls,label)=>{
+    if(editStat===key)
+      return `<span class="it ${cls}"><input class="edit-input" data-stat="${key}" value="${val}">${label}</span>`;
+    return `<span class="it ${cls}"><b data-act="edit-stat" data-stat="${key}">${val}</b>${label}</span>`;
+  };
+  document.getElementById("statsbar").innerHTML =
+    statCell("ok",st.ok,"g","成功")+statCell("fail",st.fail,"r","失败")+
+    statCell("total",st.total,"","总数")+statCell("rate",st.rate,"o","成功率")+
+    `<span class="reset" data-act="reset-stats">重置</span>`;
+  const readyN = S.devices.filter(d=>d.state==="ready").length;
+  const gt = document.getElementById("go-top");
+  gt.disabled = readyN===0;
+  gt.innerHTML = `开始烧写<small>${readyN?`${readyN} 台就绪`:"无就绪设备"}</small>`;
+
+  // 主列区
+  // 最大化(H 固件地图):TAB 语义消失,open 恒为 false
+  const open = S.tab!==null && !S.maxi;
+  const cols = document.getElementById("cols");
+  cols.className = "cols "+(open?"g-open":"g-close");
+  const devRows = S.devices.map(d=>{
+    const stMap = {
+      busy:`<span class="st busy"><i></i>烧写中</span>`,
+      ready:`<span class="st ready"><i></i>已就绪</span>`,
+      done:`<span class="st done"><i></i>烧写成功</span>`,
+      fail:`<span class="st fail"><i></i>失败</span>`,
+    };
+    let sub = d.sub;
+    if(d.state==="ready" && S.cfg.auto && d.readySince){
+      const left = Math.max(0, S.cfg.delay - (Date.now()-d.readySince)/1000);
+      sub = `自动烧写将在 <span class="cd">${left.toFixed(1)}s</span> 后开始`;
+    }
+    if(d.state==="busy") sub = `当前阶段:${phaseOf(d.progress).label}`;
+    if(d.state==="done") sub = d.sub || "烧写成功";
+    if(d.state==="fail") sub = d.sub || "失败 · 可重试";
+    const showBar = d.state==="busy" || d.state==="done";
+    const barPct = d.state==="done" ? 100 : d.progress;
+    const pct = d.state==="busy" ? Math.floor(d.progress)+"%" : (d.state==="done"?"✓":d.state==="fail"?"✗":"—");
+    const pctColor = d.state==="done"?"color:var(--green)":d.state==="fail"?"color:var(--red)":d.state==="busy"?"":"color:var(--ink-3)";
+    // 设备详情行:仅最大化(空闲高度换信息密度;mock 与真机事件流字段一致)
+    const det = S.maxi ? `<div class="det">SN <b>HC16D3000V20</b> · 芯片 <b>0x1600af01</b> HC16xx</div>
+      <div class="det">上次烧写 <b>${d.state==="done"?"✓ 成功":"— 无记录"}</b></div>` : "";
+    return `<div class="dev ${d.id===S.selected?"sel":""}" data-act="sel" data-id="${d.id}">
+      <div class="row1"><span class="nm">${d.name}</span>${stMap[d.state]}</div>
+      <div class="row2"><div class="bar"><i class="${d.state==="done"?"full":""}" style="width:${showBar?barPct:0}%"></i></div>
+      <span class="pct" style="${pctColor}">${pct}</span></div>
+      <div class="sub">${sub}</div>${det}</div>`;
+  }).join("");
+  const autoHint = `<div class="auto-hint">自动烧录 <b>${S.cfg.auto?"开("+S.cfg.delay+"s)":"关"}</b> ·
+    自动复位 <b>${S.cfg.reset?"开":"关"}</b> · 禁止再连 <b>${S.cfg.forbid?"开":"关"}</b> ·
+    分区控制 <b>${S.cfg.partCtrl?"开":"关"}</b><br>在右缘「烧录行为」TAB 中调整</div>`;
+  const devCol = `<div class="devcol">
+    <div class="sec-t">设备 <span class="mini" data-act="add-dev">+ 模拟接入设备</span></div>
+    <div class="devcard">${devRows}</div>${autoHint}</div>`;
+
+  const fwBlock = (center)=>`
+    <div class="fw-col" ${center?'style="width:100%;max-width:470px"':""}>
+      <div class="sec-t">固件 <span class="hint">烧写前请先选择</span></div>
+      <button class="fw-btn"><span class="fw-icon">▦</span>
+        <span class="fw-info"><b>HCFOTA.bin</b><span>点击更换固件文件…(原型占位)</span></span></button>
+      <div class="kv"><span>固件版本</span><b>v2.0.2</b></div>
+      <div class="kv"><span>适用机型</span><b>treadmill-v2</b></div>
+      <div class="kv"><span>大小</span><b>15.5 MiB</b></div>
+      ${S.maxi?`
+      <div class="kv"><span>固件 CRC</span><b>0x78386100</b></div>
+      <div class="kv"><span>分区数</span><b>5</b></div>
+      <div class="last-flash"><div class="lf-t">上次烧写</div>
+        <div class="kv"><span>结果</span><b class="g">成功 ✓</b></div>
+        <div class="kv"><span>耗时</span><b>53.2s</b></div>
+        <div class="kv" style="border-bottom:none"><span>时间</span><b>09:42:20</b></div>
+      </div>`:`<div class="kv" style="border-bottom:none"><span>完整性</span><b class="g">校验通过 ✓</b></div>`}
+    </div>`;
+
+  const d0 = sel();
+  const chipSvg = `<svg width="350" height="259" viewBox="50 16 370 274">
+    <path d="M64 34 C 150 20, 240 30, 268 92" fill="none" stroke="var(--orange)" stroke-width="1.6" stroke-dasharray="5 6" opacity=".85"/>
+    <rect x="58" y="28" width="12" height="12" rx="2" fill="var(--orange)"/>
+    <polygon points="92,168 252,248 252,282 92,202" fill="#1B1E23"/>
+    <polygon points="252,248 412,168 412,202 252,282" fill="#14161A"/>
+    <polygon points="252,88 412,168 252,248 92,168" fill="#23262C"/>
+    <polygon points="252,88 412,168 252,248 92,168" fill="none" stroke="#33373E" stroke-width="1.2"/>
+    <g fill="#0F1114">
+      <polygon points="112,180 121,184.5 121,200 112,195.5"/><polygon points="140,196 149,200.5 149,216 140,211.5"/>
+      <polygon points="168,212 177,216.5 177,232 168,227.5"/><polygon points="196,228 205,232.5 205,248 196,243.5"/>
+      <polygon points="224,244 233,248.5 233,264 224,259.5"/><polygon points="284,244 275,239.5 275,225 284,229.5"/>
+      <polygon points="312,228 303,223.5 303,209 312,213.5"/><polygon points="340,212 331,207.5 331,193 340,197.5"/>
+      <polygon points="368,196 359,191.5 359,177 368,181.5"/><polygon points="396,180 387,175.5 387,161 396,165.5"/>
+    </g>
+    <g transform="translate(252,172) rotate(26.565) skewX(-26.565)">
+      <text x="0" y="0" text-anchor="middle" font-family="Consolas,monospace" font-size="21" font-weight="700" fill="#C9CDD3" letter-spacing="2">HC16xx</text>
+    </g>
+    <circle cx="118" cy="166" r="4" fill="none" stroke="#C9CDD3" stroke-width="1.3"/>
+    <polygon points="252,88 412,168 252,248 92,168" fill="rgba(255,107,53,.06)"/></svg>`;
+
+  // 中央舞台:收起 = 插画 + 大读数(最大化加会话信息区);展开 = 默认固件居中 /
+  // 最大化面板独立成列(固件不移中,芯片常驻)
+  const busy0 = d0 && d0.state==="busy";
+  const pctHtml = busy0
+    ? `<b>${Math.floor(d0.progress)}%</b><span>${d0.name} · ${phaseOf(d0.progress).label}</span>`
+    : d0 && d0.state==="done" ? `<b class="idle">✓</b><span>${d0.name} · 烧写成功</span>`
+    : d0 && d0.state==="fail" ? `<b class="idle">✗</b><span>${d0.name} · 烧写失败</span>`
+    : `<b class="idle">—</b><span>${d0?d0.name:""} · 等待烧写</span>`;
+  const stageMain = `<div class="stage-main">${chipSvg}<div class="pct">${pctHtml}</div></div>`;
+  let center;
+  if(!open){
+    center = `<div class="stage">${stageMain}${S.maxi?`<div class="info-blk">${sessionInfo(d0)}</div>`:""}</div>`;
+  }else if(S.maxi){
+    center = `<div class="stage">${stageMain}</div>`;
+  }else{
+    center = `<div class="stage fw-mode">${fwBlock(true)}</div>`;
+  }
+
+  // 右列:收起 = 固件;展开 = 设置面板
+  let right, tabs;
+  const sw = (key,on,extra="")=>`<button class="sw ${on?"on":""}" data-act="sw" data-key="${key}" ${extra}></button>`;
+  if(!open){
+    right = fwBlock(false);
+    tabs = `<span class="vtab" data-act="tab" data-tab="behavior">烧录行为</span>
+            <span class="vtab" data-act="tab" data-tab="part">分区控制</span>`;
+  }else if(S.tab==="behavior"){
+    right = `<div class="panel">
+      <div class="ctl"><div class="t" style="font-size:11px;letter-spacing:.2em;color:var(--ink-3)">烧录行为</div></div>
+      <div class="ctl" style="border-top:1px solid var(--line)">
+        <div class="t"><b>自动开始烧录</b><small>设备就绪后自动触发 · 延迟 <input class="num" id="delay" value="${S.cfg.delay}" data-act="delay"> 秒</small></div>
+        ${sw("auto",S.cfg.auto)}</div>
+      <div class="ctl"><div class="t"><b>完成后自动复位</b><small>烧写成功后让设备立即重启运行</small></div>${sw("reset",S.cfg.reset)}</div>
+      <div class="ctl"><div class="t"><b>禁止再次连接</b><small>复位后不再捕获该设备</small></div>${sw("forbid",S.cfg.forbid)}</div>
+      <div class="foot-hint">设置即时生效 · 再点当前 TAB 收起,恢复芯片视图</div></div>`;
+    tabs = `<span class="vtab on" data-act="tab" data-tab="behavior">烧录行为</span>
+            <span class="vtab" data-act="tab" data-tab="part">分区控制</span>`;
+  }else{
+    const rows = PARTS.map(p=>{
+      const on = S.cfg.parts[p.key];
+      return `<div class="prow" data-act="part" data-key="${p.key}">
+        <span class="cb ${on?"on":""}"></span><span class="nm">${p.name}</span><span class="sz">${p.size}</span></div>`;
+    }).join("");
+    right = `<div class="panel">
+      <div class="ctl"><div class="t" style="font-size:11px;letter-spacing:.2em;color:var(--ink-3)">分区控制</div></div>
+      <div class="ctl" style="border-top:1px solid var(--line)">
+        <div class="t"><b>启用分区控制</b><small>关闭 = 按固件定义烧录全部分区</small></div>
+        ${sw("partCtrl",S.cfg.partCtrl)}</div>
+      <div class="pz ${S.cfg.partCtrl?"":"off"}">${rows}</div>
+      <div class="foot-hint">未勾选的分区本次烧写将跳过 · 数据来自当前固件</div></div>`;
+    tabs = `<span class="vtab" data-act="tab" data-tab="behavior">烧录行为</span>
+            <span class="vtab on" data-act="tab" data-tab="part">分区控制</span>`;
+  }
+
+  if(S.maxi){
+    const PARTCOLOR = {boot:"#8A6CF0",eromfs:"#58C08A",firmware:"#FF6B35",user_data:"#E8A33D",persistentmem:"#5FA8D3"};
+    const totalK = PARTS.reduce((a,p)=>{
+      const m = p.size.match(/^([\d.]+)\s+(KiB|MiB)$/); if(!m) return a;
+      return a + parseFloat(m[1]) * (m[2]==="MiB"?1024:1);
+    },0);
+    const segs = PARTS.map(p=>{
+      const m = p.size.match(/^([\d.]+)\s+(KiB|MiB)$/);
+      const k = m ? parseFloat(m[1])*(m[2]==="MiB"?1024:1) : 0;
+      const w = Math.max(8, k*100/totalK);
+      const skip = S.cfg.partCtrl && !S.cfg.parts[p.key];
+      return `<div class="nseg ${skip?"skip":""}" data-act="part" data-key="${p.key}"
+        style="width:${w}%;${skip?"":`background:${PARTCOLOR[p.key]}`}">
+        <span class="nsn">${p.name}</span><span class="nss">${p.size}</span></div>`;
+    }).join("");
+    const st = fmtStats();
+    const dsel = sel();
+    const cur = dsel && dsel.state==="busy" ? PHASES.indexOf(phaseOf(dsel.progress)) : -1;
+    const steps = PHASES.map((ph,i)=>{
+      const cls = !dsel ? "" : dsel.state==="done" ? "done" :
+        dsel.state==="fail" ? "" : i<cur?"done":i===cur?"now":"";
+      const sp = i===cur&&dsel.state==="busy" ? Math.floor(dsel.progress)+"%" : i<cur?"✓":"";
+      return `<div class="step ${cls}"><span class="si">${i+1}</span><span class="sn">${ph.label}</span><span class="sp">${sp}</span></div>`;
+    }).join("");
+    const bigPct = !dsel ? `<b class="idle">—</b><span>等待烧写</span>`
+      : dsel.state==="busy" ? `<b>${Math.floor(dsel.progress)}%</b><span>${dsel.name} · ${phaseOf(dsel.progress).label}</span>`
+      : dsel.state==="done" ? `<b class="idle">✓</b><span>${dsel.name} · 烧写成功</span>`
+      : dsel.state==="fail" ? `<b class="idle">✗</b><span>${dsel.name} · 烧写失败</span>`
+      : `<b class="idle">—</b><span>${dsel.name} · 已锁存待命</span>`;
+    const wsCards = S.devices.map(d=>{
+      const stm = {busy:`<span class="st busy"><i></i>烧写中</span>`,
+        ready:`<span class="st ready"><i></i>已就绪</span>`,
+        done:`<span class="st done"><i></i>成功</span>`,
+        fail:`<span class="st fail"><i></i>失败</span>`}[d.state];
+      return `<div class="wscard ${d.id===S.selected?"sel":""}" data-act="sel" data-id="${d.id}">
+        <div class="ws-h"><span class="nm">${d.name}</span>${stm}<span class="ws-sn">SN HC16D3000V20 · 0x1600af01</span></div>
+        <div class="ws-f"><div class="bar"><i style="width:${d.state==="busy"?d.progress:d.state==="done"?100:0}%"></i></div>
+          <span class="pct2">${d.state==="busy"?Math.floor(d.progress)+"%":"—"}</span>
+          <span class="ws-ph">${d.state==="busy"?"当前阶段:"+phaseOf(d.progress).label:d.state==="done"?"烧写成功 · 复位重启中":d.state==="fail"?"失败 · FINISH 非 0":"已捕获锁存 · 等待指令"}</span></div>
+      </div>`;
+    }).join("");
+    // 空工位占位:S._ph 由渲染后的实测高度决定(补足整行,多出滚动)
+    const phN = Math.max(0, S._ph ?? 2);
+    const emptySlots = Array.from({length:phN},(_,i)=>`
+      <div class="wscard empty">
+        <div class="ws-h"><span class="nm">空工位 ${S.devices.length+i+1}</span></div>
+        <div class="ws-empty">等待设备接入 · 自动捕获已启用</div>
+      </div>`).join("");
+    cols.innerHTML = `
+      <div class="devcol">
+        <div class="fwmap-card">
+          <div class="fwmap-hd"><span class="fw-icon">▦</span><b>HCFOTA.bin</b>
+            <span class="fmeta"><span>固件版本 <b>v2.0.2</b></span><span>机型 <b>treadmill-v2</b></span>
+            <span>大小 <b>15.5 MiB</b></span><span>CRC <b>0x78386100</b></span><span>上次烧写 <b style="color:var(--green)">成功 53.2s</b></span></span></div>
+          <div class="normap">${segs}</div>
+          <div class="map-legend">
+            <span style="display:flex;align-items:center;gap:6px"><span class="sw2" style="background:#FF6B35CC"></span>将烧写的分区</span>
+            <span style="display:flex;align-items:center;gap:6px"><span class="sw2 skip"></span>跳过(斜纹)</span>
+            <span>段宽 ∝ 分区容量 · 点击分区段勾选/取消</span>
+            <button class="sw ${S.cfg.partCtrl?"on":""}" data-act="sw" data-key="partCtrl" data-label="分区控制" style="flex:none"></button>
+            <span>分区控制 ${S.cfg.partCtrl?"开":"关(全部烧录)"}</span></div>
+          <div class="kv" style="margin-top:12px"><span>上次烧写</span><b class="g">成功 ✓ · 53.2s · 09:42:20</b></div>
+          <div class="ws-row">${wsCards}${emptySlots}</div>
+        </div>
+      </div>
+      <div class="stage excol">
+        <div class="ex-hd">执行 · 当前选中设备</div>
+        <div class="pct">${bigPct}</div>
+        <div class="steps">${steps}</div>
+        <div class="exctl" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
+          <div class="ex-hd">烧录行为 · 设置即时生效</div>
+          <div class="ctl" style="border-top:none">
+            <div class="t"><b>自动开始烧录</b><small>设备就绪后自动触发 · 延迟 <input class="num" id="delay" value="${S.cfg.delay}" data-act="delay"> 秒</small></div>
+            <button class="sw ${S.cfg.auto?"on":""}" data-act="sw" data-key="auto"></button></div>
+          <div class="ctl"><div class="t"><b>完成后自动复位</b><small>成功后看门狗复位重启进新固件</small></div>
+            <button class="sw ${S.cfg.reset?"on":""}" data-act="sw" data-key="reset"></button></div>
+          <div class="ctl"><div class="t"><b>禁止再次连接</b><small>复位后不再捕获该设备</small></div>
+            <button class="sw ${S.cfg.forbid?"on":""}" data-act="sw" data-key="forbid"></button></div>
+        </div>
+      </div>`;
+    // 空工位实测填充:卡片高度已由 CSS 锁死(72px),行距确定,同步测量收敛
+    const wr = document.querySelector(".ws-row");
+    if(wr){
+      const rc = wr.querySelector(".wscard:not(.empty)");
+      const re = wr.querySelector(".wscard.empty");
+      const ch = Math.max(rc?rc.offsetHeight:72, re?re.offsetHeight:72, 72);
+      const rows = Math.max(1, Math.floor((wr.clientHeight + 14) / (ch + 14)));
+      const want = Math.max(2, rows*2) - S.devices.length;
+      if(S._ph === undefined || want !== S._ph){ S._ph = want; render(); return; }
+    }
+  }else{
+    cols.innerHTML = devCol + center + right + `<div class="tabstrip">${tabs}</div>`;
+  }
+
+  // 管线
+  const d0b = sel();
+  const pipe = document.getElementById("pipe");
+  if(d0b && d0b.state==="busy"){
+    const cur = PHASES.indexOf(phaseOf(d0b.progress));
+    pipe.innerHTML = PHASES.map((ph,i)=>{
+      const cls = i<cur?"done":i===cur?"now":"";
+      const extra = i===cur?` ${Math.floor(d0b.progress)}%`:"";
+      return `${i>0?`<div class="seg ${i-1<cur?"done":""}"></div>`:""}
+        <div class="node ${cls}"><i class="bx"></i><span>${ph.label}${extra}</span></div>`;
+    }).join("");
+  }else if(d0b && d0b.state==="done"){
+    pipe.innerHTML = PHASES.map((ph,i)=>`${i>0?'<div class="seg done"></div>':""}
+      <div class="node done"><i class="bx"></i><span>${ph.label}</span></div>`).join("");
+  }else{
+    pipe.innerHTML = PHASES.map((ph,i)=>`${i>0?'<div class="seg"></div>':""}
+      <div class="node"><i class="bx"></i><span>${ph.label}</span></div>`).join("");
+  }
+
+  // 日志
+  const fd = document.getElementById("foot");
+  const latest = S.logs[S.logs.length-1];
+  fd.innerHTML = latest
+    ? `<span class="lv ${latest.cls==="err"?"":"ok"}">${latest.cls==="err"?"✕":"✓"}</span>
+       <span class="tx">${latest.t} · <span class="m">${latest.msg}</span></span>
+       <span class="more">${S.logOpen?"收起日志 ▴":"展开日志 ▾"}</span>`
+    : `<span class="tx">等待事件…</span><span class="more">展开日志 ▾</span>`;
+  const ld = document.getElementById("logdrawer");
+  // 最大化(≥720 高):日志常驻,不受 logOpen 控制;默认窗口保持抽屉行为
+  ld.style.display = (S.logOpen || S.maxi) ? "flex" : "none";
+  const devList = [...new Set(S.logs.map(l=>l.dev||"app"))];
+  const lvSel = ["info","ok","warn","err"].map(k=>
+    `<option value="${k}" ${S.logFilter.level===k?"selected":""}>${LVN[k]}</option>`).join("");
+  const devSel = `<option value="all">全部设备</option>` +
+    devList.map(d=>`<option value="${d}" ${S.logFilter.dev===d?"selected":""}>${d}</option>`).join("");
+  ld.innerHTML = `<div class="hd"><span class="tt">运行日志</span>
+      <select data-filter="dev">${devSel}</select>
+      <select data-filter="level">${lvSel}</select>
+      <span class="chip-t ${S.logAuto?"on":""}" data-act="auto-log">自动滚动</span>
+      <span class="sp"></span>
+      <span class="bt" data-act="copy-log">复制全部</span>
+      <span class="bt" data-act="export-log">导出 log</span>
+      <span class="bt" data-act="clear-log">清空</span>
+      <span class="bt" data-act="popout">独立窗口</span>
+      ${S.maxi?"":'<span class="bt" data-act="toggle-log">收起 ▴</span>'}</div>
+    <div class="lg-scroll" id="lg-scroll">${logFilt().map(l=>
+      `<div class="ln ${l.cls}"><span class="lt">[${LVN[l.cls||"info"]}]</span> <span class="t">${l.t}</span> · <span class="m">${l.msg}</span></div>`).join("")
+    || `<div class="ln"><span class="t">—</span> 无匹配日志</div>`}</div>`;
+  if(S.logAuto){
+    const sc = document.getElementById("lg-scroll");
+    if(sc) sc.scrollTop = sc.scrollHeight;
+  }
+}
+
+/* ───────── 交互 ───────── */
+document.addEventListener("click", e=>{
+  const t = e.target.closest("[data-act]");
+  if(!t) return;
+  const act = t.dataset.act;
+  if(act==="sel"){ S.selected = +t.dataset.id; render(); }
+  else if(act==="tab"){
+    if(S.tab===t.dataset.tab) S.tab=null; else S.tab=t.dataset.tab;
+    render();
+  }
+  else if(act==="flash"){
+    const ready = S.devices.filter(d=>d.state==="ready"||d.state==="fail");
+    if(!ready.length) return;
+    ready.forEach(d=>{ d.state="busy"; d.progress=0; d.readySince=null;
+      log(`${d.name} · 开始烧写(触发)`,"info",d.name); });
+    render();
+  }
+  else if(act==="sw"){
+    const k = t.dataset.key;
+    S.cfg[k] = !S.cfg[k];
+    if(k==="partCtrl" && !S.cfg.partCtrl){/* 保持勾选,仅禁用 */}
+    if(k==="auto" && !S.cfg.auto) S.devices.forEach(d=>{ if(d.state==="ready") d.readySince=null; });
+    if(k==="auto" && S.cfg.auto) S.devices.forEach(d=>{ if(d.state==="ready") d.readySince=Date.now(); });
+    const lbl = t.parentElement.querySelector("b");
+    log(`设置 · ${lbl?lbl.textContent:(t.dataset.label||t.dataset.key)} → ${S.cfg[k]?"开":"关"}`,"warn","设置");
+    render();
+  }
+  else if(act==="part"){
+    if(!S.cfg.partCtrl) return;
+    const k = t.dataset.key; S.cfg.parts[k] = !S.cfg.parts[k]; render();
+  }
+  else if(act==="edit-stat"){ editStat = t.dataset.stat; render();
+    const inp = document.querySelector(".edit-input");
+    if(inp){ inp.focus(); inp.select();
+      const commit = ()=>{ const v = Math.max(0, parseInt(inp.value)||0);
+        if(editStat==="total"){ /* 拆分到 ok:总-当前fail */ S.stats.ok = Math.max(0, v - S.stats.fail); }
+        else S.stats[editStat]=v;
+        editStat=null; render(); };
+      inp.addEventListener("keydown",ev=>{ if(ev.key==="Enter") commit(); });
+      inp.addEventListener("blur",commit);
+    }
+  }
+  else if(act==="reset-stats"){ S.stats={ok:0,fail:0}; log("统计已重置","warn","app"); render(); }
+  else if(act==="add-dev"){
+    const d = {id:S.nextId, name:`烧录器 #${S.nextId}`, state:"ready", progress:0,
+               readySince:Date.now(), sub:""};
+    S.nextId++; S.devices.push(d); S.selected=d.id;
+    log(`${d.name} · 设备接入,已自动捕获锁存`,"info",d.name);
+    render();
+  }
+  else if(act==="toggle-log"){ S.logOpen=!S.logOpen; render(); }
+  else if(act==="size"){ S.maxi=!S.maxi; render(); }
+  else if(act==="auto-log"){ S.logAuto=!S.logAuto; render(); }
+  else if(act==="clear-log"){ S.logs=[]; log("日志已清空","warn","app"); render(); }
+  else if(act==="copy-log"){
+    const txt = logText();
+    const done = ()=>{ log("已复制日志到剪贴板","ok","app"); render(); };
+    if(navigator.clipboard && navigator.clipboard.writeText)
+      navigator.clipboard.writeText(txt).then(done, ()=>fallbackCopy(txt, done));
+    else fallbackCopy(txt, done);
+  }
+  else if(act==="export-log"){
+    const blob = new Blob([logText()], {type:"text/plain;charset=utf-8"});
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "hcflasher-" + new Date().toISOString().slice(0,19).replace(/[T:]/g,"-") + ".log";
+    a.click();
+    log("日志已导出为 .log 文件","ok","app"); render();
+  }
+  else if(act==="popout"){ popoutLog(); render(); }
+});
+
+// 延迟输入与统计输入:阻止冒泡、blur 已在创建时挂
+document.addEventListener("keydown", e=>{
+  if(e.target.classList && e.target.classList.contains("num")){
+    if(e.key==="Enter") e.target.blur();
+  }
+});
+document.addEventListener("change", e=>{
+  if(e.target.dataset && e.target.dataset.filter){
+    S.logFilter[e.target.dataset.filter] = e.target.value; render();
+  }
+  if(e.target.dataset && e.target.dataset.act==="delay"){
+    S.cfg.delay = Math.min(60, Math.max(1, parseInt(e.target.value)||3));
+    S.devices.forEach(d=>{ if(d.state==="ready") d.readySince=Date.now(); });
+  }
+});
+
+/* ───────── 模拟时钟 ───────── */
+function finish(d){
+  const ok = Math.random() >= 0.12;
+  d.progress = 100;
+  if(ok){
+    S.stats.ok++;
+    d.state="done"; d.sub="烧写成功";
+    log(`${d.name} · FINISH = 0 · 烧写成功`,"ok",d.name);
+    if(S.cfg.reset){
+      setTimeout(()=>{
+        const dd = S.devices.find(x=>x.id===d.id); if(!dd) return;
+        if(S.cfg.forbid){
+          S.devices = S.devices.filter(x=>x.id!==d.id);
+          if(S.selected===d.id) S.selected = S.devices[0]?S.devices[0].id:null;
+          log(`${d.name} · 复位完成,已禁止再次连接(设备离开列表)`,"warn",d.name);
+        }else{
+          dd.state="ready"; dd.progress=0; dd.readySince=Date.now(); dd.sub="";
+          log(`${dd.name} · 复位完成,重新上线(已就绪)`,"ok",dd.name);
+        }
+        render();
+      },1400);
+    }else{
+      d.sub = "烧写成功 · 未启用自动复位,等待手动处理";
+    }
+  }else{
+    S.stats.fail++;
+    d.state="fail"; d.sub="失败 · FINISH = 0xFFFFFFFF · 可重试";
+    log(`${d.name} · FINISH = 0xFFFFFFFF · 烧写失败`,"err",d.name);
+  }
+}
+setInterval(()=>{
+  let structural = false;
+  const busy = S.devices.filter(d=>d.state==="busy");
+  busy.forEach(d=>{
+    d.progress = Math.min(100, d.progress + 3.2 + Math.random()*1.6);
+    if(d.progress>=100){ finish(d); structural=true; }
+  });
+  // 自动烧录倒计时
+  if(S.cfg.auto){
+    S.devices.forEach(d=>{
+      if(d.state==="ready" && d.readySince){
+        const left = S.cfg.delay - (Date.now()-d.readySince)/1000;
+        if(left<=0){
+          d.state="busy"; d.progress=0; d.readySince=null;
+          log(`${d.name} · 自动开始烧写(就绪 ${S.cfg.delay}s 后)`,"warn",d.name);
+          structural=true;
+        }
+      }
+    });
+  }
+  // 输入框聚焦时不重绘(保护输入焦点)
+  const ae = document.activeElement;
+  const typing = ae && (ae.classList.contains("num")||ae.classList.contains("edit-input"));
+  if(typing) return;
+  if(structural){ render(); return; }
+  // 轻量更新:仅进度文本与进度条
+  busy.forEach(d=>{
+    const row = document.querySelector(`.dev[data-id="${d.id}"]`);
+    if(row){
+      row.querySelector(".bar i").style.width = d.progress+"%";
+      row.querySelector(".pct").textContent = Math.floor(d.progress)+"%";
+      row.querySelector(".sub").textContent = `当前阶段:${phaseOf(d.progress).label}`;
+    }
+  });
+  if(S.tab===null){
+    const d0 = sel();
+    if(d0 && d0.state==="busy"){
+      const pb = document.querySelector(".stage .pct");
+      if(pb) pb.innerHTML = `<b>${Math.floor(d0.progress)}%</b><span>${d0.name} · ${phaseOf(d0.progress).label}</span>`;
+    }
+    // 倒计时文本
+    S.devices.forEach(d=>{
+      if(d.state==="ready" && d.readySince && S.cfg.auto){
+        const row = document.querySelector(`.dev[data-id="${d.id}"] .sub`);
+        if(row) row.innerHTML = `自动烧写将在 <span class="cd">${Math.max(0,S.cfg.delay-(Date.now()-d.readySince)/1000).toFixed(1)}s</span> 后开始`;
+      }
+    });
+  }
+},350);
+
+/* ───────── 启动 ───────── */
+log("HCFlasher v0.3.0 启动(可交互原型)","ok","app");
+log("烧录器 #1 · 烧写中(演示初始状态)","info","烧录器 #1");
+log("烧录器 #2 · 设备接入,已自动捕获锁存","info","烧录器 #2");
+render();
+if(location.hash.includes("measure")) __measure();
+</script>
+</body>
+</html>

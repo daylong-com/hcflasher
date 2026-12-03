@@ -11,12 +11,13 @@
 //! 4. start the updater and wait for its "alive" magic at `0x8000_01fc`
 //! 5. stream the firmware through the `0x8000_0100` chunk channel while
 //!    polling progress over the `0x8000_0000` control mailbox
-//! 6. finish command; success releases the board via the reset GPIO
+//! 6. finish command; success releases the board via the reset GPIO, then
+//!    reconfigures the watchdog so the SoC reboots into the new firmware
 
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::chip::classify;
+use crate::chip::{classify, ChipType};
 use crate::crc32::crc32;
 use crate::ddr::{run_script, DdrError};
 use crate::firmware::FirmwareImage;
@@ -25,8 +26,8 @@ use crate::protocol::{
     DDR_BOOT_FOTA_DST, DDR_BOOT_FW_SIZE, DDR_BOOT_MAGIC, DDR_BOOT_OPTS, DDR_FOTA_FULL,
     DDR_FOTA_HEADER, DDR_FULL_MARGIN, DDR_UPDATER_ADDR, FOTA_HEADER_LEN, MAILBOX_ALIVE_ADDR,
     MAILBOX_ALIVE_MAGIC, MAILBOX_CMD_FINISH, MAILBOX_CMD_PROGRESS, MAILBOX_CMD_START,
-    MAILBOX_CTRL, MAILBOX_DATA, REG_CHIP_ID, REG_GPIO_RESET, REG_SESSION_MAGIC,
-    SESSION_MAGIC_PROGRAMMER,
+    MAILBOX_CTRL, MAILBOX_DATA, REG_CHIP_ID, REG_GPIO_RESET, REG_SESSION_MAGIC, REG_WDT_CTRL,
+    REG_WDT_CTRL2, REG_WDT_LOAD, REG_WDT_LOCK, SESSION_MAGIC_PROGRAMMER,
 };
 use crate::transport::{Transport, TransportError};
 use crate::updater::builtin_updater;
@@ -45,15 +46,16 @@ const UPDATER_WAIT_STATUS: Duration = Duration::from_secs(15);
 /// Default control-reply timeout (generous: flashing firmware chunks can
 /// legitimately stall the device for a while).
 const DEFAULT_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
-/// Default latch-echo wait: the target processes the 0xA5 latch within
-/// ~1s and flips the register to 0x5A (observed on real hardware).
-const DEFAULT_LATCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// Delay between alive polls (original: `Sleep(250)`).
 const ALIVE_POLL: Duration = Duration::from_millis(250);
 /// Delay between progress polls (original: `Sleep(100)`).
 const PROGRESS_POLL: Duration = Duration::from_millis(100);
 /// Delay between control-mailbox reply polls (original: `Sleep(5)`).
 const CTRL_POLL: Duration = Duration::from_millis(5);
+/// Delay between the session-release write (0x00 @GPIO_RESET) and the
+/// watchdog rearm (original: `Sleep(1000)`; exact purpose unconfirmed —
+/// copied verbatim, gives the device a window to settle the release).
+const RELEASE_TO_WDT_DELAY: Duration = Duration::from_secs(1);
 
 /// Errors from the flashing flow.
 #[derive(Debug, thiserror::Error)]
@@ -93,7 +95,9 @@ pub enum FlashError {
 }
 
 /// Progress/trace events emitted during a flash run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// 注:含动态字符串的变体(`PartitionSkipped`)不再 `Copy`,仅 `Clone`。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlashEvent {
     /// Chip identified.
     ChipId { id: u32, family: &'static str },
@@ -167,6 +171,93 @@ pub enum FlashEvent {
     },
     /// Sampled read-back verification of the DDR download.
     VerifySlice { offset: u32, bytes: u32, ok: bool },
+    /// 分区跳过补丁:一个条目被整体清零(设备端将跳过该分区烧写)。
+    PartitionSkipped { name: String },
+    /// 分区跳过补丁完成:count = 实际清零的条目数(0 = 无命中)。
+    PartitionPatchDone { count: usize },
+    /// 成功路径写 0x00 @[`REG_GPIO_RESET`] 释放会话**之后**发出 —— 前端
+    /// 借此把"复位/释放"动作显性化(v0.3.0 真机反馈:复位视觉不可见)。
+    /// 释放本身不复位设备;真正的复位由紧随的看门狗重配触发(见下)。
+    /// auto_reset=false(会话保持)时不发。
+    SessionReleased,
+    /// 成功收尾:看门狗已重配(原版 vtable+0x54 `FUN_0041ce80` 序列,按
+    /// 芯片族分支),SoC 数秒内复位重启进新固件 —— **"烧录完成后设备
+    /// 重启"的机制**(仅释放不复位,v0.3.0 真机问题 2 根因)。仅
+    /// auto_reset=true 的成功路径发出;失败路径绝不执行。`family` 为
+    /// 芯片族名(与 [`FlashEvent::ChipId`] 一致)。
+    WatchdogRearmed { family: &'static str },
+}
+
+/// 烧录阶段状态机:把 [`FlashEvent`] 映射到 `(阶段号, 该阶段百分比)`。
+///
+/// 阶段定义(0..=6,与前端阶段条一致;百分比 `None` = 该阶段无进度值):
+///
+/// | 阶段 | 名称 | 事件 |
+/// |------|------|------|
+/// | 0 | 建立会话 | SessionLatched / SessionMagic / ChipId / CrcFixed / PartitionSkipped / PartitionPatchDone |
+/// | 1 | 初始化内存 | DdrInit |
+/// | 2 | 写入烧录程序 | UpdaterWritten |
+/// | 3 | 写入固件 | FotaMode / DownloadFotaDone / VerifySlice / FotaWriteProgress(带百分比) |
+/// | 4 | 启动烧录程序 | RunUpdater / RunUpdaterOk / RunUpdaterFail / UpdaterAlive / BootParamsProbe / PostMortem |
+/// | 5 | 烧写闪存 | UpgradeOngoing / Progress(百分比透传) |
+/// | 6 | 完成 | Finished(成功 = 100)/ SessionReleased / WatchdogRearmed |
+///
+/// 不属于任何阶段的事件(诊断/高频:WatchdogDisabled、WaitDiag、
+/// UpdaterWait、ChunkServed)返回 `None` —— 前端不推阶段进度。
+pub fn phase_of_event(ev: &FlashEvent) -> Option<(u8, Option<u8>)> {
+    match ev {
+        // 0 建立会话
+        FlashEvent::SessionLatched
+        | FlashEvent::SessionMagic { .. }
+        | FlashEvent::ChipId { .. }
+        | FlashEvent::CrcFixed { .. }
+        | FlashEvent::PartitionSkipped { .. }
+        | FlashEvent::PartitionPatchDone { .. } => Some((0, None)),
+        // 1 初始化内存
+        FlashEvent::DdrInit { .. } => Some((1, None)),
+        // 2 写入烧录程序
+        FlashEvent::UpdaterWritten { .. } => Some((2, None)),
+        // 3 写入固件
+        FlashEvent::FotaMode { .. }
+        | FlashEvent::DownloadFotaDone
+        | FlashEvent::VerifySlice { .. } => Some((3, None)),
+        // FotaWriteProgress:written*100/total(u64 中间量防溢出),
+        // saturating 后 clamp 0..=99(100 留给 Finished)
+        FlashEvent::FotaWriteProgress { written, total } => {
+            let percent = if *total == 0 {
+                0u8
+            } else {
+                (u64::from(*written) * 100 / u64::from(*total)).min(99) as u8
+            };
+            Some((3, Some(percent)))
+        }
+        // 4 启动烧录程序
+        FlashEvent::RunUpdater
+        | FlashEvent::RunUpdaterOk
+        | FlashEvent::RunUpdaterFail
+        | FlashEvent::UpdaterAlive
+        | FlashEvent::BootParamsProbe { .. }
+        | FlashEvent::PostMortem { .. } => Some((4, None)),
+        // 5 烧写闪存:设备端百分比透传
+        FlashEvent::UpgradeOngoing => Some((5, None)),
+        FlashEvent::Progress { percent } => Some((5, Some(*percent))),
+        // 6 完成:成功 = 100,失败无百分比
+        FlashEvent::Finished { code } => {
+            if *code == 0 {
+                Some((6, Some(100)))
+            } else {
+                Some((6, None))
+            }
+        }
+        // 会话释放(复位)与看门狗重配都归入完成阶段
+        FlashEvent::SessionReleased => Some((6, None)),
+        FlashEvent::WatchdogRearmed { .. } => Some((6, None)),
+        // 其余(诊断/高频)事件不推阶段
+        FlashEvent::WatchdogDisabled
+        | FlashEvent::WaitDiag { .. }
+        | FlashEvent::UpdaterWait { .. }
+        | FlashEvent::ChunkServed { .. } => None,
+    }
 }
 
 /// Tunables for one flash run.
@@ -192,17 +283,25 @@ pub struct FlashOptions {
     /// 诊断开关:跳过整包 FOTA 下载(仅下载 updater 后直接 EXEC),
     /// 用于判别"EXEC 失效"还是"大批量写入破坏目标状态"。
     pub skip_fota_download: bool,
-    /// 诊断开关:EXEC 前写 0xB8818504=0(sfburn.ini AutoRun 同款,疑似看门狗禁用)。
+    /// 诊断开关:EXEC 前写 0xB8818504=0(sfburn.ini AutoRun 同款;该寄存器
+    /// 已确证为看门狗控制寄存器 —— 与成功路径的重配序列 [`rearm_watchdog`]
+    /// 同一目标,写 0 = 停喂)。
     pub watchdog_disable: bool,
     /// updater 来源:"embedded"(固件内嵌,原版默认)或 "builtin"(内置镜像)。
     pub updater_source: String,
-    /// How long to wait for the 0x5A latch echo after writing 0xA5.
-    pub latch_timeout: Duration,
     /// How long to wait for each control-mailbox reply before giving up.
     ///
     /// The original polls forever; a bounded wait turns a mid-flash device
     /// failure into a clean error instead of a hung thread.
     pub reply_timeout: Duration,
+    /// 跳过的分区名列表(分区跳过补丁,见 [`Self::skip_parts`] 流程注)。
+    /// **默认空 = 按固件定义全部烧录**。仅对容器固件的条目表生效。
+    pub skip_parts: Vec<String>,
+    /// 烧写成功后是否自动复位设备:写 0x00 @[`REG_GPIO_RESET`] 释放会话 +
+    /// 等 1s 后重配看门狗踢出复位(原版 `state+0x335c` 门控,默认开)。
+    /// 与 `skip_reset_gpio` 同时成立才执行;关闭时成功后保持会话不释放
+    /// (设备不复位、不重枚举、updater 仍活着)。**默认 true**。
+    pub auto_reset: bool,
 }
 
 impl Default for FlashOptions {
@@ -213,12 +312,13 @@ impl Default for FlashOptions {
             skip_reset_gpio: false,
             alive_timeout: DEFAULT_ALIVE_TIMEOUT,
             updater_return_timeout: DEFAULT_UPDATER_RETURN_TIMEOUT,
-            latch_timeout: DEFAULT_LATCH_TIMEOUT,
             session_already_latched: false,
             skip_fota_download: false,
             watchdog_disable: false,
             updater_source: String::from("embedded"),
             reply_timeout: DEFAULT_REPLY_TIMEOUT,
+            skip_parts: Vec::new(),
+            auto_reset: true,
         }
     }
 }
@@ -283,6 +383,21 @@ pub fn flash_fota(
         return Err(FlashError::UnknownChipId(id));
     };
     on_event(FlashEvent::ChipId { id, family: chip.name() });
+
+    // 1.5 分区跳过补丁(默认关闭:skip_parts 空 = 按固件定义全部烧录)。
+    //
+    // 在 CRC 修复之前执行 —— 补丁改的是镜像内条目表,之后的 fix_crc 会
+    // 自动重算 word0(§6 链式 CRC:流式 crc32 拼接等价于整文件计算,
+    // 见 crc32.rs 与 fix_crc 注释,补丁只改内容不改口径)。
+    // 不按运行时 full/header-only 模式门控:该判定依赖 DDR 容量,要在
+    // DDR init 之后才可知,而条目表两种模式下都在镜像内由设备端解析,
+    // 补丁对两种模式语义一致;仅要求镜像为合法分区容器(is_container)。
+    // **设备端对零化条目的处理需真机验证**(对齐厂商打包器 -s/--skip
+    // 思路,但 zero-entry 路径未在真机确认)。
+    if !options.skip_parts.is_empty() && firmware.is_container() {
+        let count = patch_skip_partitions(firmware, &options.skip_parts, on_event);
+        on_event(FlashEvent::PartitionPatchDone { count });
+    }
 
     // 2. firmware CRC fix-up (the device validates against it)
     let crc_before = firmware.stored_crc().unwrap_or(0);
@@ -555,9 +670,7 @@ pub fn flash_fota(
             let code = i32::from_le_bytes(poll_ctrl(transport, options)?.to_le_bytes());
             on_event(FlashEvent::Finished { code });
             if code == 0 {
-                if !options.skip_reset_gpio {
-                    transport.write_mem(REG_GPIO_RESET, &[0])?;
-                }
+                finish_success(transport, chip, options, on_event)?;
                 return Ok(());
             }
             return Err(FlashError::DeviceResult(describe_result(code), code));
@@ -569,9 +682,7 @@ pub fn flash_fota(
             let code = i32::from_le_bytes(poll_ctrl(transport, options)?.to_le_bytes());
             on_event(FlashEvent::Finished { code });
             if code == 0 {
-                if !options.skip_reset_gpio {
-                    transport.write_mem(REG_GPIO_RESET, &[0])?;
-                }
+                finish_success(transport, chip, options, on_event)?;
                 return Ok(());
             }
             return Err(FlashError::DeviceResult(describe_result(code), code));
@@ -581,6 +692,121 @@ pub fn flash_fota(
         });
         thread::sleep(PROGRESS_POLL);
     }
+}
+
+/// 分区跳过补丁:把 `skip_parts` 命中的烧写条目在 payload_header 条目表里
+/// 整体清零(32B),设备端解析条目表时跳过对应分区,不再烧写其内容。
+///
+/// 权威格式(docs/HC_FOTA_FORMAT_HANDOFF.md):
+/// - payload_header @文件 0x40(1024B):crc@0x40 / entry_number@0x44 /
+///   条目表 31×32B @0x60 起;
+/// - partinfo 名字表与条目按索引一一对应(names[i] ↔ entry[i]),取自
+///   [`FirmwareImage::partinfo_names`];
+/// - §6 CRC 链式算法:`payload_header.crc = crc32(0, 表[crc 清 0], 1024)`
+///   续 `crc32(payload)`;payload = 文件 0x440.. 末尾。之后的 fix_crc 会
+///   重算 word0 —— 流式 CRC32 拼接等价于整文件计算,补丁只改内容。
+///
+/// 命中判定:条目名 ∈ skip_parts 且条目非空(len>0)。返回清零的条目数;
+/// 无命中时不改镜像、直接返回 0。
+///
+/// **设备端对零化条目的处理需真机验证**(厂商打包器 `-s/--skip` 是打包期
+/// 跳过,zero-entry 是烧录期跳过,路径未在真机确认)。
+fn patch_skip_partitions(
+    firmware: &mut FirmwareImage,
+    skip_parts: &[String],
+    on_event: &mut dyn FnMut(FlashEvent),
+) -> usize {
+    let Some(names) = firmware.partinfo_names() else {
+        return 0;
+    };
+    let entries = firmware.payload_entries();
+    let hit: Vec<(usize, String)> = entries
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| {
+            e.length > 0
+                && names
+                    .get(*i)
+                    .is_some_and(|n| skip_parts.iter().any(|s| s == n))
+        })
+        .map(|(i, _)| (i, names[i].clone()))
+        .collect();
+    if hit.is_empty() {
+        return 0;
+    }
+    {
+        let data = firmware.as_bytes_mut();
+        for (i, name) in &hit {
+            // 32B 条目整体清零(含 index/offset/length/erase 等全部字段)
+            let base = 0x60 + i * 32;
+            data[base..base + 32].fill(0);
+            on_event(FlashEvent::PartitionSkipped { name: name.clone() });
+        }
+        // 按 §6 重算 payload_header.crc:字段本身清 0 参与计算,payload
+        // = 0x440 起到文件尾(= uncompressed_length − 1024,自洽)
+        data[0x40..0x44].copy_from_slice(&0u32.to_le_bytes());
+        let mut crc = crc32(0, &data[0x40..0x440]);
+        crc = crc32(crc, &data[0x440..]);
+        data[0x40..0x44].copy_from_slice(&crc.to_le_bytes());
+    }
+    hit.len()
+}
+
+/// FINISH=0 成功收尾(原版信箱循环尾 `FUN_0041b5b0` 顺序,逐字对照):
+///
+/// 1. 写 0x00 @[`REG_GPIO_RESET`] 释放会话 → [`FlashEvent::SessionReleased`]
+/// 2. `Sleep(1000)`(原版照抄;确切目的未确证,给设备端处理释放留窗口)
+/// 3. 看门狗重配(原版 vtable+0x54,按芯片族分支)→
+///    [`FlashEvent::WatchdogRearmed`]
+///
+/// 看门狗踢出后 SoC 数秒内复位重启进新固件 —— **仅靠 0x00 释放不复位**
+/// (v0.3.0 真机问题 2 根因:释放后 updater 永远活着)。重配必须发生在
+/// 本函数内、返回后 job 线程随即关句柄(与原版 vtable+0x60 一致);
+/// **失败路径绝不调用本函数**。auto_reset=false(会话保持)时只返回、
+/// 不释放也不踢看门狗。
+fn finish_success(
+    transport: &mut dyn Transport,
+    chip: ChipType,
+    options: &FlashOptions,
+    on_event: &mut dyn FnMut(FlashEvent),
+) -> Result<(), FlashError> {
+    if options.auto_reset && !options.skip_reset_gpio {
+        transport.write_mem(REG_GPIO_RESET, &[0])?;
+        // 释放动作显性化(v0.3.0 真机反馈:复位视觉不可见)
+        on_event(FlashEvent::SessionReleased);
+        thread::sleep(RELEASE_TO_WDT_DELAY);
+        rearm_watchdog(transport, chip)?;
+        on_event(FlashEvent::WatchdogRearmed { family: chip.name() });
+    }
+    Ok(())
+}
+
+/// 看门狗重配(原版 vtable+0x54 `FUN_0041ce80` 逐字对照,32 位寄存器写)。
+///
+/// 族码 = 芯片分类(与 updater 选择同源,原版 record+0x74):
+///
+/// | 族 | 序列 |
+/// |----|------|
+/// | HC15xx/HC16xx | `LOAD ← 0xFFF9_900C` → `CTRL ← 0x26`(直配,无锁)|
+/// | HC17xx-A(0x1700Axxx)| `LOCK ← 0x1ACCE551`(解锁)→ `LOAD ← 0xFFFF_FFF0` → `CTRL ← 2` → `CTRL2 ← 0xC100` → `LOCK ← 0`(重锁)|
+///
+/// 写入后看门狗开始倒计时(数秒级),**调用后不得再做任何设备操作**。
+fn rearm_watchdog(transport: &mut dyn Transport, chip: ChipType) -> Result<(), FlashError> {
+    match chip {
+        ChipType::Hc15xx | ChipType::Hc16xx => {
+            transport.write_mem(REG_WDT_LOAD, &0xFFF9_900Cu32.to_le_bytes())?;
+            transport.write_mem(REG_WDT_CTRL, &0x26u32.to_le_bytes())?;
+        }
+        ChipType::Hc17xx => {
+            // 0x1ACCE551("ACCESS-ENABLE"谐音,ARM 看门狗解锁魔数)
+            transport.write_mem(REG_WDT_LOCK, &0x1ACC_E551u32.to_le_bytes())?;
+            transport.write_mem(REG_WDT_LOAD, &0xFFFF_FFF0u32.to_le_bytes())?;
+            transport.write_mem(REG_WDT_CTRL, &0x2u32.to_le_bytes())?;
+            transport.write_mem(REG_WDT_CTRL2, &0xC100u32.to_le_bytes())?;
+            transport.write_mem(REG_WDT_LOCK, &0u32.to_le_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 /// Write the 16-byte control request.
@@ -659,7 +885,8 @@ fn serve_chunk(
 mod tests {
     use super::{flash_fota, FlashError, FlashEvent, FlashOptions};
     use crate::protocol::{
-        MailboxData, MAILBOX_ALIVE_MAGIC, MAILBOX_CTRL, MAILBOX_DATA, REG_CHIP_ID, REG_GPIO_RESET,
+        MailboxData, MAILBOX_ALIVE_MAGIC, MAILBOX_CTRL, MAILBOX_DATA, REG_CHIP_ID,
+        REG_GPIO_RESET, REG_WDT_CTRL, REG_WDT_CTRL2, REG_WDT_LOAD, REG_WDT_LOCK,
     };
     use crate::transport::{MockTransport, Transport, TransportError};
     use std::collections::VecDeque;
@@ -832,6 +1059,11 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, FlashEvent::Finished { code: 0 })));
+        // 成功路径(auto_reset 默认开)写 0x00 释放后必须发出 SessionReleased
+        // (v0.3.0 真机反馈:复位视觉不可见)
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, FlashEvent::SessionReleased)));
         // CRC fix-up happened on the image.
         assert_eq!(image.stored_crc(), Some(expected_crc));
     }
@@ -921,5 +1153,326 @@ mod tests {
         assert!(events
             .iter()
             .all(|e| !matches!(e, FlashEvent::Progress { percent: 100 })));
+    }
+
+    // ---- 阶段状态机(phase_of_event)映射表测试 ----
+
+    /// 每个代表性事件一条断言:阶段号 + 阶段百分比(含边界)。
+    #[test]
+    fn phase_of_event_mapping_table() {
+        use super::phase_of_event;
+        let cases: Vec<(FlashEvent, (u8, Option<u8>))> = vec![
+            // 0 建立会话
+            (FlashEvent::SessionLatched, (0, None)),
+            (
+                FlashEvent::SessionMagic { previous: 0, written: true, final_word: 0x1995 },
+                (0, None),
+            ),
+            (FlashEvent::ChipId { id: 0x1600_0001, family: "HC16xx" }, (0, None)),
+            (FlashEvent::CrcFixed { old: 0, new: 1 }, (0, None)),
+            (FlashEvent::PartitionSkipped { name: "boot".into() }, (0, None)),
+            (FlashEvent::PartitionPatchDone { count: 1 }, (0, None)),
+            // 1 初始化内存
+            (FlashEvent::DdrInit { ddr_size: 0x0400_0000 }, (1, None)),
+            // 2 写入烧录程序
+            (FlashEvent::UpdaterWritten { bytes: 0x82000 }, (2, None)),
+            // 3 写入固件
+            (FlashEvent::FotaMode { full: true }, (3, None)),
+            (FlashEvent::DownloadFotaDone, (3, None)),
+            (FlashEvent::VerifySlice { offset: 0, bytes: 0x400, ok: true }, (3, None)),
+            // FotaWriteProgress 百分比 = written*100/total,saturating + clamp 0..=99
+            (FlashEvent::FotaWriteProgress { written: 50, total: 100 }, (3, Some(50))),
+            (FlashEvent::FotaWriteProgress { written: u32::MAX, total: 1 }, (3, Some(99))),
+            (FlashEvent::FotaWriteProgress { written: 0, total: 0 }, (3, Some(0))),
+            // 4 启动烧录程序
+            (FlashEvent::RunUpdater, (4, None)),
+            (FlashEvent::RunUpdaterOk, (4, None)),
+            (FlashEvent::RunUpdaterFail, (4, None)),
+            (FlashEvent::UpdaterAlive, (4, None)),
+            (
+                FlashEvent::BootParamsProbe {
+                    magic: 0,
+                    dst: 0,
+                    opts: 0,
+                    flag: 0,
+                    fw_size: 0,
+                    ok: true,
+                },
+                (4, None),
+            ),
+            (
+                FlashEvent::PostMortem {
+                    code_intact: true,
+                    bss_zero: false,
+                    alive_value: 0,
+                    code_head: [0; 16],
+                    bss_head: [0; 16],
+                },
+                (4, None),
+            ),
+            // 5 烧写闪存:设备端百分比透传
+            (FlashEvent::UpgradeOngoing, (5, None)),
+            (FlashEvent::Progress { percent: 42 }, (5, Some(42))),
+            // 6 完成:成功 100,失败无百分比
+            (FlashEvent::Finished { code: 0 }, (6, Some(100))),
+            (FlashEvent::Finished { code: -0x11 }, (6, None)),
+            // 会话释放(成功路径写 0x00 后发)= 阶段 6
+            (FlashEvent::SessionReleased, (6, None)),
+            // 看门狗重配(成功收尾,踢出复位)= 阶段 6
+            (FlashEvent::WatchdogRearmed { family: "HC16xx" }, (6, None)),
+        ];
+        for (ev, expect) in &cases {
+            assert_eq!(phase_of_event(ev), Some(*expect), "event {ev:?}");
+        }
+        // 非阶段事件(WaitDiag / WatchdogDisabled / UpdaterWait / ChunkServed)
+        // → None:不推阶段
+        assert_eq!(
+            phase_of_event(&FlashEvent::WaitDiag {
+                marker: 0x1995,
+                marker_ok: true,
+                device_present: true,
+            }),
+            None
+        );
+        assert_eq!(phase_of_event(&FlashEvent::WatchdogDisabled), None);
+        assert_eq!(
+            phase_of_event(&FlashEvent::UpdaterWait { elapsed_s: 3, device_present: false }),
+            None
+        );
+        assert_eq!(
+            phase_of_event(&FlashEvent::ChunkServed {
+                offset: 0,
+                bytes: 0x1000,
+                dst: 0,
+                crc: 0,
+            }),
+            None
+        );
+    }
+
+    // ---- 分区跳过补丁单测 ----
+
+    /// 构造 32B hcfota_entry(upgrade 变体,权威布局,docs/
+    /// HC_FOTA_FORMAT_HANDOFF.md §1)。
+    #[allow(clippy::too_many_arguments)]
+    fn mk_entry(
+        idx: u8,
+        dev_index: u8,
+        dev_type: u8,
+        enable: u8,
+        off_pay: u32,
+        len: u32,
+        erase: u32,
+        etype: u8,
+        off_dev: u32,
+    ) -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[0] = idx;
+        e[1] = dev_index;
+        e[2] = dev_type;
+        e[3] = enable;
+        e[4..8].copy_from_slice(&off_pay.to_le_bytes());
+        e[8..12].copy_from_slice(&len.to_le_bytes());
+        e[12..16].copy_from_slice(&erase.to_le_bytes());
+        e[16] = etype;
+        e[20..24].copy_from_slice(&off_dev.to_le_bytes());
+        e
+    }
+
+    /// 最小容器固件:64B header + 1024B payload_header(3 条目
+    /// boot / user_data / partinfo)+ payload(boot/user_data 内容 +
+    /// partinfo 名字表)。布局对齐 docs/HC_FOTA_FORMAT_HANDOFF.md。
+    fn container_firmware() -> Vec<u8> {
+        let mut v = vec![0u8; 0x440];
+        v[0x44..0x48].copy_from_slice(&3u32.to_le_bytes());
+        v[0x60..0x80].copy_from_slice(&mk_entry(0, 0, 0, 1, 0x0, 0x100, 0x100, 0, 0x0));
+        v[0x80..0xA0].copy_from_slice(&mk_entry(1, 0, 0, 1, 0x100, 0x100, 0x100, 0, 0x1000));
+        v[0xA0..0xC0].copy_from_slice(&mk_entry(2, 0xFF, 6, 0, 0x200, 0x1F0, 0, 4, 0xFFFF_FFFF));
+        v.resize(0x440 + 0x200 + 0x1F0, 0);
+        // boot / user_data 内容做可辨识标记
+        for b in &mut v[0x440..0x540] {
+            *b = 0xAA;
+        }
+        for b in &mut v[0x540..0x640] {
+            *b = 0xBB;
+        }
+        // partinfo 名字表(names[i] ↔ entry[i],16B 槽位 NUL 终止)
+        let pi = 0x440 + 0x200;
+        v[pi..pi + 5].copy_from_slice(b"boot\0");
+        v[pi + 16..pi + 26].copy_from_slice(b"user_data\0");
+        v[pi + 32..pi + 41].copy_from_slice(b"partinfo\0");
+        v
+    }
+
+    #[test]
+    fn partition_skip_patch_zeroes_entries_and_recomputes_crc() {
+        let mut image = crate::firmware::FirmwareImage::new(container_firmware());
+        assert!(image.is_container(), "最小容器应被识别为分区容器");
+        let boot_entry_before = image.as_bytes()[0x60..0x80].to_vec();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events2 = Arc::clone(&events);
+        let mut on_event = move |e: FlashEvent| {
+            events2.lock().expect("lock").push(e);
+        };
+        let count =
+            super::patch_skip_partitions(&mut image, &["user_data".to_string()], &mut on_event);
+        assert_eq!(count, 1, "应恰好清零 user_data 一个条目");
+
+        // 事件:只跳过 user_data,未动 boot
+        let events = events.lock().expect("lock").clone();
+        assert_eq!(
+            events,
+            vec![FlashEvent::PartitionSkipped {
+                name: "user_data".into()
+            }]
+        );
+
+        let data = image.as_bytes();
+        // user_data 条目 32B 全零;boot 条目原样
+        assert!(data[0x80..0xA0].iter().all(|&b| b == 0), "user_data 条目应全零");
+        assert_eq!(&data[0x60..0x80], &boot_entry_before[..], "boot 条目不应被改动");
+
+        // payload_header.crc == §6 链式重算值:字段清 0 后
+        // crc32(0, ph, 1024) 续 crc32(payload)
+        let expect_ph = {
+            let mut ph = data[0x40..0x440].to_vec();
+            ph[0..4].copy_from_slice(&0u32.to_le_bytes());
+            crate::crc32::crc32(crate::crc32::crc32(0, &ph), &data[0x440..])
+        };
+        assert_eq!(
+            u32::from_le_bytes(data[0x40..0x44].try_into().expect("crc field")),
+            expect_ph
+        );
+
+        // fix_crc 后 word0 == 链式期望值:header[crc 清 0] 续 payload_header
+        // 续 payload —— 流式 CRC32 拼接等价于整文件计算(zlib 口径,
+        // 与 crc32.rs 一致,其标准校验值 0xCBF43926 已单测钉死)
+        let word0 = image.fix_crc();
+        let whole = image.as_bytes().to_vec();
+        let expect_w0 = {
+            let mut w = whole.clone();
+            w[0..4].copy_from_slice(&0u32.to_le_bytes());
+            let c = crate::crc32::crc32(0, &w[..0x40]);
+            let c = crate::crc32::crc32(c, &w[0x40..0x440]);
+            crate::crc32::crc32(c, &w[0x440..])
+        };
+        assert_eq!(word0, expect_w0);
+        assert_eq!(image.stored_crc(), Some(expect_w0));
+    }
+
+    #[test]
+    fn partition_skip_patch_no_hit_leaves_image_untouched() {
+        let mut image = crate::firmware::FirmwareImage::new(container_firmware());
+        let before = image.as_bytes().to_vec();
+        let mut on_event = |_: FlashEvent| {};
+        let count = super::patch_skip_partitions(&mut image, &["eromfs".to_string()], &mut on_event);
+        assert_eq!(count, 0, "无命中不改镜像");
+        assert_eq!(image.as_bytes(), &before[..]);
+    }
+
+    #[test]
+    fn auto_reset_controls_gpio_release_write() {
+        // 默认值:skip_parts 空、auto_reset = true
+        let defaults = FlashOptions::default();
+        assert!(defaults.skip_parts.is_empty());
+        assert!(defaults.auto_reset);
+
+        // auto_reset = true(默认):成功后写 0x00 @REG_GPIO_RESET 复位释放
+        let dev = ScriptedDevice::new(Vec::new());
+        dev.set_alive();
+        dev.queue_ctrl(&[(2, 100), (2, 0)]);
+        let mut inner = dev.inner.clone();
+        let mut image = crate::firmware::FirmwareImage::new(firmware());
+        flash_fota(&mut LatchEcho(dev), &mut image, &FlashOptions::default(), &mut |_| {})
+            .expect("flash succeeds");
+        let mut b = [0u8; 1];
+        inner.read_mem(REG_GPIO_RESET, &mut b).expect("read");
+        assert_eq!(b[0], 0x00, "auto_reset=true 应写 0x00 释放设备");
+
+        // auto_reset = false:成功后不写复位,锁存值 0xA5 保留(会话不释放)
+        let dev = ScriptedDevice::new(Vec::new());
+        dev.set_alive();
+        dev.queue_ctrl(&[(2, 100), (2, 0)]);
+        let mut inner = dev.inner.clone();
+        let mut image = crate::firmware::FirmwareImage::new(firmware());
+        let opts = FlashOptions {
+            auto_reset: false,
+            ..FlashOptions::default()
+        };
+        flash_fota(&mut LatchEcho(dev), &mut image, &opts, &mut |_| {})
+            .expect("flash succeeds");
+        let mut b = [0u8; 1];
+        inner.read_mem(REG_GPIO_RESET, &mut b).expect("read");
+        assert_eq!(b[0], 0xA5, "auto_reset=false 不应写 0x00(会话保持)");
+    }
+
+    #[test]
+    fn watchdog_rearm_sequence_per_family() {
+        // 成功路径(auto_reset=true)必须按原版 vtable+0x54 FUN_0041ce80
+        // 序列重配看门狗 —— 看门狗踢出后 SoC 复位重启进新固件("烧录完成
+        // 后设备重启"的机制;v0.3.0 真机问题 2:仅写 0x00 释放不复位)。
+        let read_word = |t: &mut dyn Transport, addr: u32| {
+            let mut b = [0u8; 4];
+            t.read_mem(addr, &mut b).expect("read");
+            u32::from_le_bytes(b)
+        };
+
+        // HC16xx(0x1600xxxx → 族 2):LOAD ← 0xFFF9900C → CTRL ← 0x26
+        let dev = ScriptedDevice::new(Vec::new());
+        dev.set_alive();
+        dev.queue_ctrl(&[(2, 100), (2, 0)]);
+        let mut inner = dev.inner.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev2 = Arc::clone(&events);
+        let mut image = crate::firmware::FirmwareImage::new(firmware());
+        flash_fota(&mut LatchEcho(dev), &mut image, &FlashOptions::default(), &mut |e| {
+            ev2.lock().expect("lock").push(e);
+        })
+        .expect("flash succeeds");
+        assert_eq!(read_word(&mut inner, REG_WDT_LOAD), 0xFFF9_900C, "HC16xx 看门狗重载值");
+        assert_eq!(read_word(&mut inner, REG_WDT_CTRL), 0x26, "HC16xx 看门狗控制");
+        assert_eq!(read_word(&mut inner, REG_WDT_LOCK), 0, "HC16xx 不动锁寄存器");
+        // 事件顺序:SessionReleased → WatchdogRearmed(family 与 ChipId 一致)
+        let events = events.lock().expect("lock").clone();
+        let rel = events
+            .iter()
+            .position(|e| matches!(e, FlashEvent::SessionReleased))
+            .expect("SessionReleased 应发出");
+        assert!(
+            matches!(
+                events.get(rel + 1),
+                Some(FlashEvent::WatchdogRearmed { family: "HC16xx" })
+            ),
+            "SessionReleased 后应紧跟 WatchdogRearmed,实际 {events:?}"
+        );
+
+        // HC17xx-A(0x1700Axxx → 族 3):解锁 → 配置 → 重锁
+        let dev = ScriptedDevice::new(Vec::new());
+        dev.inner.seed_word(REG_CHIP_ID, 0x1700_A001);
+        dev.set_alive();
+        dev.queue_ctrl(&[(2, 100), (2, 0)]);
+        let mut inner = dev.inner.clone();
+        let mut image = crate::firmware::FirmwareImage::new(firmware());
+        flash_fota(&mut LatchEcho(dev), &mut image, &FlashOptions::default(), &mut |_| {})
+            .expect("flash succeeds");
+        assert_eq!(read_word(&mut inner, REG_WDT_LOCK), 0, "HC17xx 序列以重锁收尾");
+        assert_eq!(read_word(&mut inner, REG_WDT_LOAD), 0xFFFF_FFF0, "HC17xx 看门狗重载值");
+        assert_eq!(read_word(&mut inner, REG_WDT_CTRL), 2, "HC17xx 看门狗控制");
+        assert_eq!(read_word(&mut inner, REG_WDT_CTRL2), 0xC100, "HC17xx 控制寄存器 2");
+
+        // auto_reset = false:看门狗寄存器一律不动(会话保持)
+        let dev = ScriptedDevice::new(Vec::new());
+        dev.set_alive();
+        dev.queue_ctrl(&[(2, 100), (2, 0)]);
+        let mut inner = dev.inner.clone();
+        let mut image = crate::firmware::FirmwareImage::new(firmware());
+        let opts = FlashOptions {
+            auto_reset: false,
+            ..FlashOptions::default()
+        };
+        flash_fota(&mut LatchEcho(dev), &mut image, &opts, &mut |_| {}).expect("flash succeeds");
+        assert_eq!(read_word(&mut inner, REG_WDT_LOAD), 0, "auto_reset=false 不应写看门狗");
+        assert_eq!(read_word(&mut inner, REG_WDT_CTRL), 0, "auto_reset=false 不应写看门狗");
     }
 }

@@ -73,6 +73,11 @@ impl FirmwareImage {
         &self.data
     }
 
+    /// 可变访问整个镜像(host 侧镜像补丁用,如分区跳过补丁)。
+    pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+
     /// Recompute word 0 as the CRC-32 of the entire file with word 0
     /// **zeroed first**.
     ///
@@ -175,14 +180,55 @@ impl FirmwareImage {
         self.fix_crc()
     }
 
-    /// Whether word 4 marks a sectioned container (`0x5A5AA5A5`).
+    /// Whether the image is a partitioned FOTA container.
+    ///
+    /// 两种口径都认:
+    /// - 权威 HCFOTA 结构(hcfota_header @0x00 + hcfota_payload_header
+    ///   @0x40 且 `entry_number ∈ 1..=31`,docs/HC_FOTA_FORMAT_HANDOFF.md
+    ///   §4)—— 真实产物 HCFOTA.bin 的 word4 是机型名(如 "trea…"),
+    ///   不是魔数,只有这一口径能命中真实固件;
+    /// - word4 == `0x5A5AA5A5`(MVP 时代的分区容器标记,保留兼容)。
     #[must_use]
     pub fn is_container(&self) -> bool {
+        // 权威口径:payload_header 完整在文件内且条目数合法
+        if self.data.len() >= 0x440 {
+            let n = u32::from_le_bytes(self.data[0x44..0x48].try_into().expect("len checked"));
+            if (1..=31).contains(&n) {
+                return true;
+            }
+        }
         if self.data.len() < 5 * 4 {
             return false;
         }
         let b: [u8; 4] = self.data[16..20].try_into().expect("len checked");
         u32::from_le_bytes(b) == crate::protocol::FOTA_CONTAINER_MAGIC
+    }
+
+    /// 容器烧写分区清单:`(名字, 条目 length 字节)`。
+    ///
+    /// partinfo 名字表与条目按索引一一对应(names[i] ↔ entry[i]),只取
+    /// `entry_type == 0`(normal,真实烧写分区);条目表为空或缺 partinfo
+    /// 名字表时返回 `vec![]`。前端分区勾选列表的数据源。
+    #[must_use]
+    pub fn partitions(&self) -> Vec<(String, u32)> {
+        let entries = self.payload_entries();
+        if entries.is_empty() {
+            return vec![];
+        }
+        let Some(names) = self.partinfo_names() else {
+            return vec![];
+        };
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.entry_type == 0)
+            .filter_map(|(i, e)| {
+                names
+                    .get(i)
+                    .filter(|n| !n.is_empty())
+                    .map(|n| (n.clone(), e.length))
+            })
+            .collect()
     }
 
     /// 权威条目表解析(hcfota_payload_header @0x40,1024B):

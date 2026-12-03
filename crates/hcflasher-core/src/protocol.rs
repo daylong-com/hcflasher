@@ -42,6 +42,16 @@ pub const REG_SESSION_MAGIC: u32 = 0xB881_8A00;
 /// `sys_hcprogrammer_check` 要求的会话标记值。
 pub const SESSION_MAGIC_PROGRAMMER: u16 = 0x1995;
 
+/// 看门狗重载值寄存器(FINISH 成功后重配:HC15xx/HC16xx ← 0xFFF9_900C,
+/// HC17xx-A ← 0xFFFF_FFF0;原版 vtable+0x54 `FUN_0041ce80`)。
+pub const REG_WDT_LOAD: u32 = 0xB881_8500;
+/// 看门狗控制寄存器(HC15xx/HC16xx ← 0x26,HC17xx-A ← 2)。
+pub const REG_WDT_CTRL: u32 = 0xB881_8504;
+/// 看门狗控制寄存器 2(仅 HC17xx-A 序列使用,← 0xC100)。
+pub const REG_WDT_CTRL2: u32 = 0xB881_8508;
+/// 看门狗锁寄存器(0x1ACCE551 解锁 / 0 重锁;仅 HC17xx-A 序列使用)。
+pub const REG_WDT_LOCK: u32 = 0xB881_851C;
+
 /// Updater load address and execution entry in device DDR.
 pub const DDR_UPDATER_ADDR: u32 = 0xA000_1000;
 /// Updater arguments block address in device DDR.

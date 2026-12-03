@@ -9,9 +9,12 @@
 //!   embedded `ddrinfo` register script.
 //! - [`ddr`] — the register-script interpreter executed over the transport
 //!   before the updater runs.
-//! - [`transport`] — device memory access (`read_mem` / `write_mem` / `exec`).
-//!   [`transport::UsbTransport`] speaks the HCProgrammer USB bulk protocol;
-//!   [`transport::MockTransport`] is an in-memory fake for tests.
+//! - [`transport`] — device memory access (`read_mem` / `write_mem` / `exec`)
+//!   over the HCProgrammer USB bulk protocol (16-byte command headers);
+//!   [`transport::MockTransport`] is an in-memory fake for tests. Real
+//!   dongles are only reachable through the vendor KMDF driver
+//!   ([`win_driver::DriverTransport`], Windows only) — libusb/WinUSB
+//!   paths were removed in v0.3.0.
 //! - [`protocol`] — address map, mailbox record layouts and constants.
 //! - [`fota`] — the per-device flashing flow: chip identification, DDR init,
 //!   updater download and run, mailbox streaming, completion handshake.

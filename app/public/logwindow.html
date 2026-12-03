@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HCFlasher 运行日志</title>
+  <style>
+    :root {
+      --bg: #12151A;
+      --ink: #E4E6EA;
+      --ink-2: #9BA0A8;
+      --ink-3: #5F646D;
+      --line: #26292E;
+      --line-2: #33373E;
+      --orange: #FF6B35;
+      --green: #58C08A;
+      --red: #E5655E;
+    }
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      background: var(--bg);
+      color: var(--ink-2);
+      font: 12px/1.7 "Cascadia Mono", Consolas, monospace;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      flex: none;
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      padding: 12px 16px 10px;
+      border-bottom: 1px solid var(--line);
+      font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+    header .tt { color: var(--ink); font-weight: 650; font-size: 13px; }
+    header .sub { color: var(--ink-3); font-size: 11px; }
+    header .st { margin-left: auto; font-size: 11px; color: var(--ink-3); }
+    header .st.live { color: var(--green); }
+    header .st.bad { color: var(--red); }
+    main {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px 16px 14px;
+      scrollbar-width: thin;
+      scrollbar-color: var(--line-2) transparent;
+    }
+    .ln { padding: 2px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ink-2); }
+    .ln .lv, .ln .t { color: var(--ink-3); }
+    .ln.ok .m { color: var(--green); }
+    .ln.err .m { color: var(--red); }
+    .ln.warn .m { color: var(--orange); }
+    .hint { color: var(--ink-3); padding: 6px 0; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
+  </style>
+</head>
+<body>
+  <header>
+    <span class="tt">HCFlasher 运行日志</span>
+    <span class="sub">独立窗口 · 实时同步</span>
+    <span class="st" id="st">等待主窗口同步…</span>
+  </header>
+  <main id="lg"><div class="hint">暂无日志</div></main>
+  <script>
+    (function () {
+      "use strict";
+      var LVN = { ok: "成功", info: "信息", warn: "警告", dbg: "调试", err: "失败" };
+      var lg = document.getElementById("lg");
+      var st = document.getElementById("st");
+      var lines = []; // { t, lv, msg }
+      var MAX = 500;
+
+      function esc(s) {
+        return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      }
+
+      // 行渲染同主窗口:[级别] 时间 · 消息,级别配色
+      function lineHtml(l) {
+        var lv = l.lv || "info";
+        return '<div class="ln ' + esc(lv) + '">'
+          + '<span class="lv">[' + esc(LVN[lv] || lv) + ']</span> '
+          + '<span class="t">' + esc(l.t || "") + '</span> · '
+          + '<span class="m">' + esc(l.msg || "") + '</span>'
+          + '</div>';
+      }
+
+      function scrollBottom() {
+        lg.scrollTop = lg.scrollHeight;
+      }
+
+      function renderAll() {
+        lg.innerHTML = lines.length
+          ? lines.map(lineHtml).join("")
+          : '<div class="hint">暂无日志</div>';
+        scrollBottom();
+      }
+
+      function appendOne(l) {
+        var hint = lg.querySelector(".hint");
+        if (hint) hint.remove();
+        lg.insertAdjacentHTML("beforeend", lineHtml(l));
+        scrollBottom();
+      }
+
+      function setLive(text, cls) {
+        st.textContent = text;
+        st.className = "st" + (cls ? " " + cls : "");
+      }
+
+      function entryOf(raw) {
+        return { t: raw.t || "", lv: raw.lv || "info", msg: raw.msg || "" };
+      }
+
+      var T = window.__TAURI__;
+      if (T && T.event && typeof T.event.listen === "function") {
+        T.event.listen("log://snapshot", function (e) {
+          var p = e.payload || {};
+          lines = (p.lines || []).map(entryOf).slice(-MAX);
+          renderAll();
+          setLive("实时同步中", "live");
+        });
+        T.event.listen("log://push", function (e) {
+          var p = e.payload || {};
+          lines.push(entryOf(p.entry || p));
+          if (lines.length > MAX) lines.splice(0, lines.length - MAX);
+          appendOne(lines[lines.length - 1]);
+          setLive("实时同步中", "live");
+        });
+        // 监听注册完毕,请求主窗口回放快照(防竞态:主窗口的创建后快照可能发得更早)
+        if (typeof T.event.emit === "function") {
+          try {
+            T.event.emit("log://snapshot-request");
+          } catch (err) {
+            /* 主窗口会在创建完成后主动回放,静默即可 */
+          }
+        }
+      } else {
+        setLive("Tauri 运行时不可用 · 无法同步日志", "bad");
+        lg.innerHTML = '<div class="hint">未检测到 Tauri 全局运行时(window.__TAURI__),请从主窗口「独立窗口」按钮打开本页。</div>';
+      }
+    })();
+  </script>
+</body>
+</html>

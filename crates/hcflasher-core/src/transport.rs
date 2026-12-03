@@ -3,19 +3,17 @@
 //! The flashing flow only needs three primitives — [`Transport::read_mem`],
 //! [`Transport::write_mem`] and [`Transport::exec`] — mirroring the vtable
 //! slots (+0x30 read, +0x34 write, +0x64 start) HCProgrammer's flow calls
-//! on its transport object. [`UsbTransport`] implements them over the
-//! HCProgrammer USB bulk protocol (VID 0x6871 / PID 0x1700); [`MockTransport`]
-//! is an in-memory fake used across the test suite.
+//! on its transport object. Real dongles speak the HCProgrammer USB bulk
+//! protocol and are only reachable through the vendor KMDF driver
+//! ([`crate::win_driver::DriverTransport`], Windows only — the device
+//! enumerates under `HiChip16xxUSB.sys`, not WinUSB, so libusb cannot
+//! claim it); [`MockTransport`] is an in-memory fake used across the test
+//! suite.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use rusb::UsbContext;
-
-use crate::protocol::{
-    CMD_EXEC_MAGIC, CMD_READ_MAGIC, CMD_WRITE_MAGIC, USB_CMD_HEADER_LEN, USB_READ_CHUNK,
-    USB_WRITE_CHUNK,
-};
+use crate::protocol::{CMD_EXEC_MAGIC, USB_CMD_HEADER_LEN};
 
 /// USB identities HCProgrammer accepts (both verified against the original):
 ///
@@ -70,6 +68,9 @@ pub trait Transport: Send {
 }
 
 /// Encode the 16-byte USB command header.
+// 仅 Windows 厂商驱动路径(win_driver)在非测试构建使用本构造器;Linux
+// 非测试构建只剩单测引用,避免 dead_code 告警。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn header(magic: u32, addr: u32, len: u32) -> [u8; USB_CMD_HEADER_LEN] {
     let mut b = [0u8; USB_CMD_HEADER_LEN];
     b[0..4].copy_from_slice(&magic.to_le_bytes());
@@ -86,126 +87,68 @@ pub(crate) fn header(magic: u32, addr: u32, len: u32) -> [u8; USB_CMD_HEADER_LEN
 /// 帧 94557:`c1c09319 001000a0 00000000 00000000`)。之前 Windows 路径
 /// 曾把 entry 放进 len 槽 → 目标读到跳转地址 0,EXEC 被静默忽略,
 /// v0.2.16-v0.2.30 所有真机失败均由此而来。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn exec_frame(entry: u32) -> [u8; USB_CMD_HEADER_LEN] {
     header(CMD_EXEC_MAGIC, entry, 0)
 }
 
-/// One attachable HCProgrammer dongle.
+/// One attachable HCProgrammer dongle (vendor-driver path only).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeviceInfo {
-    /// USB bus number (libusb path only; 0 for driver-path devices).
-    pub bus: u8,
-    /// Device address on the bus (libusb path only; 0 for driver-path).
-    pub address: u8,
+    /// Registry device-interface symlink (the open/reopen identity).
+    pub symlink: String,
     /// USB serial-number string, when the device exposes one.
     pub serial: Option<String>,
-    /// How the device is reached. `libusb` = bound to WinUSB (or unbound);
-    /// `driver` = bound to the vendor KMDF driver (`HiChip16xxUSB.sys`),
-    /// reached through its file interface.
-    pub source: DeviceSource,
-    /// Registry symlink for driver-path devices (reopen identity).
-    pub path: Option<String>,
 }
 
-/// Which transport a discovered device uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum DeviceSource {
-    /// libusb/WinUSB path (bus+address identify the instance).
-    LibUsb,
-    /// Vendor KMDF driver file interface (registry symlink identifies it).
-    Driver,
-}
-
-/// Identity used to reopen a discovered device.
+/// Identity used to (re)open a discovered device: the vendor-driver
+/// registry symlink. 厂商驱动(HiChip16xxUSB KMDF)是唯一的真机传输路径,
+/// symlink 即 `SetupDiGetDeviceInterfaceDetailW` 返回的接口路径。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum DeviceId {
-    /// libusb bus/address pair.
-    Usb { bus: u8, address: u8 },
-    /// Registry device-interface symlink (driver path).
-    DriverPath { symlink: String },
+pub struct DeviceId {
+    /// Registry device-interface symlink.
+    pub symlink: String,
 }
 
-/// Enumerate every attached dongle across both transports.
+/// Enumerate every attached dongle through the vendor driver.
 ///
-/// Windows first walks the registry device classes for instances bound to
-/// the vendor KMDF driver (the identity the HiChip16xxUSB.inf installs for
-/// VID_1CBE&PID_0005), then adds libusb-visible dongles that are not
-/// already covered. Other platforms only enumerate via libusb.
+/// **厂商驱动仅 Windows**:`HiChip16xxUSB.sys` 是 Windows KMDF 驱动,
+/// 其它平台没有对应的设备实例可枚举,返回空列表。
 ///
 /// # Errors
-/// Only fails when libusb itself cannot enumerate (missing permissions,
-/// no backend); individual unusable devices are skipped silently.
+/// 仅当枚举本身失败时返回错误;当前实现里单个不可用设备被静默跳过,
+/// 故实际不会失败(保留 `Result` 以稳定前端契约)。
 pub fn list_flash_devices() -> Result<Vec<DeviceInfo>, TransportError> {
-    let mut out = Vec::new();
     #[cfg(windows)]
-    out.extend(crate::win_driver::list_driver_devices());
-    let ctx = rusb::Context::new().map_err(|e| TransportError::Usb(e.to_string()))?;
-    for device in ctx.devices().map_err(|e| TransportError::Usb(e.to_string()))?.iter() {
-        let Ok(desc) = device.device_descriptor() else {
-            continue;
-        };
-        if !is_dongle(desc.vendor_id(), desc.product_id()) {
-            continue;
-        }
-        // Skip dongles without the bulk pair the protocol needs.
-        let Ok(config) = device.active_config_descriptor() else {
-            continue;
-        };
-        let has_bulk = config.interfaces().any(|iface| {
-            iface
-                .descriptors()
-                .next()
-                .is_some_and(|s| {
-                    s.endpoint_descriptors().any(|ep| {
-                        ep.direction() == rusb::Direction::Out
-                            && ep.transfer_type() == rusb::TransferType::Bulk
-                    }) && s.endpoint_descriptors().any(|ep| {
-                        ep.direction() == rusb::Direction::In
-                            && ep.transfer_type() == rusb::TransferType::Bulk
-                    })
-                })
-        });
-        if !has_bulk {
-            continue;
-        }
-        let serial = device
-            .open()
-            .ok()
-            .and_then(|h| {
-                desc.serial_number_string_index()
-                    .and_then(|i| h.read_string_descriptor_ascii(i).ok())
-            })
-            .filter(|s| !s.is_empty());
-        out.push(DeviceInfo {
-            bus: device.bus_number(),
-            address: device.address(),
-            serial,
-            source: DeviceSource::LibUsb,
-            path: None,
-        });
-    }
-    Ok(out)
+    let devs: Vec<DeviceInfo> = crate::win_driver::list_driver_devices()
+        .into_iter()
+        .map(|d| DeviceInfo {
+            symlink: d.symlink,
+            serial: d.serial,
+        })
+        .collect();
+    #[cfg(not(windows))]
+    let devs: Vec<DeviceInfo> = Vec::new();
+    Ok(devs)
 }
 
 /// Reopen a discovered device and return the transport that reaches it.
 ///
-/// Driver-path devices are preferred (the vendor KMDF driver is what the
-/// original installs); libusb only reaches dongles bound to WinUSB.
-///
 /// # Errors
-/// [`TransportError::Usb`] when neither transport can open the instance.
+/// [`TransportError::Usb`] when the driver interface cannot be opened —
+/// or always on non-Windows (厂商驱动不存在于其它平台)。
 pub fn open_device(id: &DeviceId) -> Result<Box<dyn Transport>, TransportError> {
-    match id {
-        #[cfg(windows)]
-        DeviceId::DriverPath { symlink } => {
-            Ok(Box::new(crate::win_driver::DriverTransport::open(symlink)?))
-        }
-        #[cfg(not(windows))]
-        DeviceId::DriverPath { .. } => Err(TransportError::Usb(
+    #[cfg(windows)]
+    let opened = crate::win_driver::DriverTransport::open(&id.symlink)
+        .map(|t| Box::new(t) as Box<dyn Transport>);
+    #[cfg(not(windows))]
+    let opened = {
+        let _ = &id.symlink;
+        Err(TransportError::Usb(
             "vendor-driver devices are only supported on Windows".into(),
-        )),
-        DeviceId::Usb { bus, address } => Ok(Box::new(UsbTransport::open_by_location(*bus, *address)?)),
-    }
+        ))
+    };
+    opened
 }
 
 /// In-memory fake device: a flat little-endian u32 word map.
@@ -284,198 +227,6 @@ impl Transport for MockTransport {
 
     fn exec(&mut self, _entry: u32) -> Result<(), TransportError> {
         self.maybe_fail()
-    }
-}
-
-/// USB bulk transport speaking the HCProgrammer device protocol.
-///
-/// Wire shape (recovered from `FUN_00420e00` / `FUN_00420f80` /
-/// `FUN_00421150`):
-///
-/// - read:  OUT `[0x1992B0B1, addr, n, 0]`, IN `n` bytes (max 0x200/trx)
-/// - write: OUT `[0x1991A0A1, addr, n, 0]`, OUT data (max 0x400/trx),
-///   IN 4-byte status (value not validated by the original)
-/// - exec:  OUT `[0x1993C0C1, 0, entry, 0]`
-pub struct UsbTransport {
-    device: rusb::DeviceHandle<rusb::Context>,
-    out_ep: u8,
-    in_ep: u8,
-    timeout: std::time::Duration,
-}
-
-impl std::fmt::Debug for UsbTransport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UsbTransport").finish_non_exhaustive()
-    }
-}
-
-impl UsbTransport {
-    /// Open the first matching device and claim its first interface,
-    /// picking the first bulk OUT/IN endpoint pair.
-    ///
-    /// On Windows this requires the vendor WinUSB driver
-    /// (`HiChip16xxUSB.inf`, VID_1CBE&PID_0005 co-installer payload) to be
-    /// bound to the dongle; libusb reaches the device through WinUSB.
-    ///
-    /// # Errors
-    /// - [`TransportError::Usb`] when enumeration fails, the device is
-    ///   absent, the interface cannot be claimed, or no bulk endpoint pair
-    ///   exists.
-    pub fn open() -> Result<Self, TransportError> {
-        let ctx = rusb::Context::new().map_err(|e| TransportError::Usb(e.to_string()))?;
-        Self::open_with_filter(&ctx, None)
-    }
-
-    /// Open the matching device at a specific bus/address. Pair with
-    /// [`list_flash_devices`] so the UI can target one dongle among many.
-    ///
-    /// # Errors
-    /// Same as [`UsbTransport::open`], plus "device vanished" if the
-    /// location no longer holds a matching device.
-    pub fn open_by_location(bus: u8, address: u8) -> Result<Self, TransportError> {
-        let ctx = rusb::Context::new().map_err(|e| TransportError::Usb(e.to_string()))?;
-        Self::open_with_filter(&ctx, Some((bus, address)))
-    }
-
-    /// Adjust transfer timeout (default 5 s).
-    pub fn set_timeout(&mut self, timeout: std::time::Duration) {
-        self.timeout = timeout;
-    }
-
-    fn open_with_filter(
-        ctx: &rusb::Context,
-        location: Option<(u8, u8)>,
-    ) -> Result<Self, TransportError> {
-        let mut found: Option<(rusb::Device<rusb::Context>, u8, u8)> = None;
-        for device in ctx.devices().map_err(|e| TransportError::Usb(e.to_string()))?.iter() {
-            if let Some((bus, addr)) = location
-                && (device.bus_number() != bus || device.address() != addr)
-            {
-                continue;
-            }
-            let desc = device
-                .device_descriptor()
-                .map_err(|e| TransportError::Usb(e.to_string()))?;
-            if !is_dongle(desc.vendor_id(), desc.product_id()) {
-                continue;
-            }
-            let config = device
-                .active_config_descriptor()
-                .map_err(|e| TransportError::Usb(e.to_string()))?;
-            for iface in config.interfaces() {
-                // Only the first alternate setting of each interface.
-                let Some(setting) = iface.descriptors().next() else {
-                    continue;
-                };
-                let out_ep = setting.endpoint_descriptors().find(|ep| {
-                    ep.direction() == rusb::Direction::Out
-                        && ep.transfer_type() == rusb::TransferType::Bulk
-                });
-                let in_ep = setting.endpoint_descriptors().find(|ep| {
-                    ep.direction() == rusb::Direction::In
-                        && ep.transfer_type() == rusb::TransferType::Bulk
-                });
-                if let (Some(o), Some(i)) = (out_ep, in_ep) {
-                    found = Some((device, o.address(), i.address()));
-                    break;
-                }
-            }
-            if found.is_some() {
-                break;
-            }
-        }
-        let Some((device, out_ep, in_ep)) = found else {
-            return Err(TransportError::Usb(match location {
-                Some((bus, addr)) => format!(
-                    "no HC dongle at bus {bus} addr {addr} (want any of {USB_IDS:?})"
-                ),
-                None => format!("no HC dongle found (want any of {USB_IDS:?})"),
-            }));
-        };
-        Self::from_device(device, out_ep, in_ep)
-    }
-
-    fn from_device(
-        device: rusb::Device<rusb::Context>,
-        out_ep: u8,
-        in_ep: u8,
-    ) -> Result<Self, TransportError> {
-        let handle = device
-            .open()
-            .map_err(|e| TransportError::Usb(e.to_string()))?;
-        // Detach kernel drivers when possible so the interface can be claimed.
-        let _ = handle.set_auto_detach_kernel_driver(true);
-        handle
-            .claim_interface(0)
-            .map_err(|e| TransportError::Usb(format!("claim interface 0: {e}")))?;
-        Ok(Self {
-            device: handle,
-            out_ep,
-            in_ep,
-            timeout: std::time::Duration::from_secs(5),
-        })
-    }
-
-    /// One raw bulk OUT transfer.
-    fn write_raw(&self, data: &[u8]) -> Result<(), TransportError> {
-        self.device
-            .write_bulk(self.out_ep, data, self.timeout)
-            .map(|_| ())
-            .map_err(|e| TransportError::Usb(e.to_string()))
-    }
-
-    /// One raw bulk IN transfer; returns bytes actually received.
-    fn read_raw(&self, buf: &mut [u8]) -> Result<usize, TransportError> {
-        self.device
-            .read_bulk(self.in_ep, buf, self.timeout)
-            .map_err(|e| TransportError::Usb(e.to_string()))
-    }
-}
-
-impl Transport for UsbTransport {
-    fn read_mem(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), TransportError> {
-        let mut off = 0usize;
-        while off < buf.len() {
-            let n = (buf.len() - off).min(USB_READ_CHUNK);
-            self.write_raw(&header(CMD_READ_MAGIC, addr + off as u32, n as u32))?;
-            let got = self.read_raw(&mut buf[off..off + n])?;
-            if got != n {
-                return Err(TransportError::Protocol(format!(
-                    "short read at {addr:#010x}+{off:#x}: {got} of {n} bytes"
-                )));
-            }
-            off += n;
-        }
-        Ok(())
-    }
-
-    fn write_mem(&mut self, addr: u32, data: &[u8]) -> Result<(), TransportError> {
-        let mut off = 0usize;
-        while off < data.len() {
-            let n = (data.len() - off).min(USB_WRITE_CHUNK);
-            self.write_raw(&header(
-                CMD_WRITE_MAGIC,
-                addr + off as u32,
-                n as u32,
-            ))?;
-            self.write_raw(&data[off..off + n])?;
-            let mut status = [0u8; 4];
-            let got = self.read_raw(&mut status)?;
-            if got != 4 {
-                return Err(TransportError::Protocol(format!(
-                    "short write-status at {addr:#010x}+{off:#x}: {got} of 4 bytes"
-                )));
-            }
-            off += n;
-        }
-        Ok(())
-    }
-
-    // NOTE: EXEC 布局经 exec_frame() 统一(入口在 +4),布局论证与教训
-    // 见 exec_frame 文档。UsbTransport(libusb)与 win_driver 的
-    // DriverTransport 共用同一构造器,杜绝两条路径布局漂移。
-    fn exec(&mut self, entry: u32) -> Result<(), TransportError> {
-        self.write_raw(&exec_frame(entry))
     }
 }
 
