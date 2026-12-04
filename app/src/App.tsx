@@ -886,7 +886,7 @@ export function App() {
     } else if (status === "fail") {
       sub = finMsg.get(d.id) || "失败 · 可重试";
     } else if (status === "blocked") {
-      sub = "禁止设备连接已开启 · 该设备不会被自动连接";
+      sub = "捕获已暂停 · 关闭「禁止设备连接」开关后即可重新烧写";
     } else if (watcherCfg.autoStart) {
       sub = `自动烧写已启用(延迟 ${watcherCfg.delaySecs}s)`;
     } else {
