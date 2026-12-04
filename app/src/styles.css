@@ -200,7 +200,6 @@ button { font-family: inherit; }
 .dev .bar i.full { background: var(--green); }
 .dev .pct { font: 650 12.5px "Cascadia Mono", Consolas, monospace; color: var(--orange); }
 .dev .sub { margin-top: 7px; font-size: 11.5px; color: var(--ink-3); }
-.dev .sub .cd { color: var(--orange); font-weight: 600; }
 
 .dev-none { padding: 16px 2px; font-size: 12.5px; color: var(--ink-3); line-height: 1.8; }
 
@@ -568,7 +567,6 @@ button { font-family: inherit; }
   grid-template-rows: minmax(0, 1fr);
   column-gap: 26px;
 }
-.bench.maxi .tabstrip { display: none; }
 .bench.maxi .pipe { display: none; }
 
 .bench.maxi .devcol {
@@ -777,10 +775,12 @@ button { font-family: inherit; }
 .step .sp { margin-left: auto; font: 650 12px "Cascadia Mono", monospace; color: var(--ink-3); }
 .step.now .sp { color: var(--orange); }
 
-/* 右下角:烧录行为控制(设置即时生效) */
+/* 右下角:烧录行为控制(设置即时生效)。首行线用 nth-of-type(2) 精确
+   命中 —— :first-of-type 按元素类型匹配,exctl 首子元素是 ex-hd div,
+   永远轮不到 .ctl(审查发现) */
 .exctl { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
 .exctl .ctl { padding: 7px 0; }
-.exctl .ctl:first-of-type { border-top: none; }
+.exctl div:nth-of-type(2) { border-top: none; }
 
 /* 会话捕获门置位后的设备状态(灰点,同 blocked 视觉) */
 .dev .st.gated { color: var(--ink-3); }
@@ -793,7 +793,7 @@ button { font-family: inherit; }
 .bench.log-res .logdrawer {
   position: static;
   flex: none;
-  height: 300px;
+  height: clamp(170px, 28vh, 300px);
   box-shadow: none;
 }
 .bench.log-res .lg-scroll { max-height: none; flex: 1; min-height: 0; }

@@ -31,7 +31,15 @@ pub enum DdrError {
     /// The script block did not start with the magic header.
     #[error("ddrinfo script header not found")]
     NoHeader,
+    /// 寄存器轮询在时限内未达到期望值(原版无超时;这里必须有界,否则
+    /// USB 读一直成功时 flash_fota 永不返回 —— active 永久占用、UI 永久
+    /// busy,唯一出路是重启应用,审查发现 M5)。
+    #[error("register poll timeout at {0:#010x}")]
+    PollTimeout(u32),
 }
+
+/// 单个轮询条目的时限(真实 DDR 训练在毫秒级;60s 已含裕量)。
+const POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// One decoded script entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,10 +167,14 @@ pub fn run_script(transport: &mut dyn Transport, script: &[u32]) -> Result<u32, 
             Opcode::WritePoll(addr, val) => {
                 transport.write_mem(addr, &val.to_le_bytes())?;
                 let mut cur = [0u8; 4];
+                let deadline = std::time::Instant::now() + POLL_TIMEOUT;
                 loop {
                     transport.read_mem(addr, &mut cur)?;
                     if u32::from_le_bytes(cur) == val {
                         break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(DdrError::PollTimeout(addr));
                     }
                 }
             }
@@ -172,19 +184,27 @@ pub fn run_script(transport: &mut dyn Transport, script: &[u32]) -> Result<u32, 
             }
             Opcode::PollBitsSet(addr, want, mask) => {
                 let mut cur = [0u8; 4];
+                let deadline = std::time::Instant::now() + POLL_TIMEOUT;
                 loop {
                     transport.read_mem(addr, &mut cur)?;
                     if u32::from_le_bytes(cur) & mask == want {
                         break;
                     }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(DdrError::PollTimeout(addr));
+                    }
                 }
             }
             Opcode::PollBitsClear(addr, want, mask) => {
                 let mut cur = [0u8; 4];
+                let deadline = std::time::Instant::now() + POLL_TIMEOUT;
                 loop {
                     transport.read_mem(addr, &mut cur)?;
                     if u32::from_le_bytes(cur) & mask != want {
                         break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(DdrError::PollTimeout(addr));
                     }
                 }
             }

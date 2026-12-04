@@ -92,6 +92,11 @@ pub enum FlashError {
     /// The device requested a firmware chunk beyond the image end.
     #[error("device requested chunk at {offset:#010x} beyond firmware size {size:#x}")]
     ChunkOutOfRange { offset: u32, size: usize },
+    /// 烧写本体已成功(FINISH=0 已回报),仅复位/看门狗收尾失败。调用方
+    /// **不得**重试全流程 —— 会话已释放、看门狗可能半配,重跑会再次 EXEC
+    /// 打断 NOR 写入(与 [`FlashError::UpdaterNoReturn`] 同诫)。
+    #[error("flash completed but reset finish-up failed: {0}")]
+    PostFinish(String),
 }
 
 /// Progress/trace events emitted during a flash run.
@@ -368,6 +373,17 @@ pub fn flash_fota(
             transport.read_mem(REG_SESSION_MAGIC, &mut back)?;
             final_word = u32::from_le_bytes(back);
         }
+        // 读回校验:补写未生效(ROM 对整字写的实现差异)时 updater 的
+        // sys_hcprogrammer_check 会直接返回 → EXEC 后所有读挂起,只能等
+        // WaitDiag 0xE66A 事后指认 —— 在 EXEC 前重写一次兜底(审查发现 L5)。
+        if previous != SESSION_MAGIC_PROGRAMMER
+            && final_word & 0xFFFF != u32::from(SESSION_MAGIC_PROGRAMMER)
+        {
+            transport.write_mem(REG_SESSION_MAGIC, &final_word.to_le_bytes())?;
+            let mut check = [0u8; 4];
+            transport.read_mem(REG_SESSION_MAGIC, &mut check)?;
+            final_word = u32::from_le_bytes(check);
+        }
         on_event(FlashEvent::SessionMagic {
             previous,
             written: previous != SESSION_MAGIC_PROGRAMMER,
@@ -424,6 +440,10 @@ pub fn flash_fota(
     let fw_size = firmware.size() as u32;
     transport.write_mem(DDR_BOOT_FW_SIZE, &fw_size.to_le_bytes())?;
     let full = ddr_size != 0 && ddr_size >= fw_size.saturating_add(DDR_FULL_MARGIN);
+    // EC(magic)两种模式都写确定值:full = 0xABCD_1234(updater 据此选
+    // 整包直写),header-only = 0(updater 走信箱拉流)。旧实现 header-only
+    // 不写 EC,区域是 DDR init 后的未初始化垃圾,4c 探针无条件要求
+    // FULL magic → header-only 每次必然"boot 参数被破坏"(审查发现 H3)。
     if full {
         transport.write_mem(DDR_BOOT_FOTA_DST, &DDR_FOTA_FULL.to_le_bytes())?;
         transport.write_mem(DDR_BOOT_OPTS, &options.boot_opts.to_le_bytes())?;
@@ -431,6 +451,7 @@ pub fn flash_fota(
     } else {
         transport.write_mem(DDR_BOOT_FOTA_DST, &DDR_FOTA_HEADER.to_le_bytes())?;
         transport.write_mem(DDR_BOOT_OPTS, &options.boot_opts.to_le_bytes())?;
+        transport.write_mem(DDR_BOOT_MAGIC, &0u32.to_le_bytes())?;
         transport.write_mem(DDR_FOTA_HEADER, firmware.header()?)?;
     }
     transport.write_mem(DDR_BOOT_FLAG, &0u32.to_le_bytes())?;
@@ -465,7 +486,9 @@ pub fn flash_fota(
         }
         // 采样校验:随机抽 4 个 1KiB 块读回比对,证明数据真实落在目标 DDR。
         // 采样偏移与长度都对齐到 4 字节 —— 设备侧 DDR 读取按字访问,非对齐
-        // 读会返回错位数据造成假阳性。
+        // 读会返回错位数据造成假阳性。<0x800 的镜像放不下两次采样,直接
+        // 跳过(下溢会 panic,审查发现 L4)。
+        if total as usize >= 0x800 {
         let mut seed = total ^ 0x9E37_79B9;
         for _ in 0..4 {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -503,6 +526,7 @@ pub fn flash_fota(
                 )));
             }
         }
+        }
     }
 
     // 4c. 探针:FOTA 大批量写入后,读回 boot 参数区核对 —— 若 dongle 写路径
@@ -516,7 +540,7 @@ pub fn flash_fota(
         let dst = u32::from_le_bytes(bp[8..12].try_into().expect("20 bytes"));
         let opts = u32::from_le_bytes(bp[12..16].try_into().expect("20 bytes"));
         let flag = u32::from_le_bytes(bp[16..20].try_into().expect("20 bytes"));
-        let ok = magic == BOOT_MAGIC_FULL_FOTA
+        let ok = magic == if full { BOOT_MAGIC_FULL_FOTA } else { 0 }
             && dst == (if full { DDR_FOTA_FULL } else { DDR_FOTA_HEADER })
             && opts == options.boot_opts
             && flag == 0
@@ -720,14 +744,18 @@ fn patch_skip_partitions(
         return 0;
     };
     let entries = firmware.payload_entries();
+    // 与 partitions()(UI 数据源)同口径:只匹配 entry_type==0(normal)
+    // 且名字非空的条目 —— 否则 skip_parts 里的 "updater"/"ddrinfo" 等名字
+    // 会命中 type 2/3/4 条目,或空名命中全零名字槽(审查发现 L1)。
     let hit: Vec<(usize, String)> = entries
         .iter()
         .enumerate()
         .filter(|(i, e)| {
-            e.length > 0
+            e.entry_type == 0
+                && e.length > 0
                 && names
                     .get(*i)
-                    .is_some_and(|n| skip_parts.iter().any(|s| s == n))
+                    .is_some_and(|n| !n.is_empty() && skip_parts.iter().any(|s| s == n))
         })
         .map(|(i, _)| (i, names[i].clone()))
         .collect();
@@ -771,11 +799,23 @@ fn finish_success(
     on_event: &mut dyn FnMut(FlashEvent),
 ) -> Result<(), FlashError> {
     if options.auto_reset && !options.skip_reset_gpio {
-        transport.write_mem(REG_GPIO_RESET, &[0])?;
-        // 释放动作显性化(v0.3.0 真机反馈:复位视觉不可见)
-        on_event(FlashEvent::SessionReleased);
-        thread::sleep(RELEASE_TO_WDT_DELAY);
-        rearm_watchdog(transport, chip)?;
+        // 收尾错误映射为 PostFinish:此时 Finished{0} 已回报、NOR 已写完,
+        // 收尾失败必须与"烧写失败"区分 —— 调用方对 Transport 类错误会重试
+        // 全流程,对一台已烧好的设备重跑 = 再次 EXEC(审查发现 M1)。
+        // HC17xx 序列中断会把看门狗留在解锁态(LOCK=0x1ACCE551),错误信息
+        // 中提示手动复位兜底。
+        let r = (|| -> Result<(), FlashError> {
+            transport.write_mem(REG_GPIO_RESET, &[0])?;
+            // 释放动作显性化(v0.3.0 真机反馈:复位视觉不可见)
+            on_event(FlashEvent::SessionReleased);
+            thread::sleep(RELEASE_TO_WDT_DELAY);
+            rearm_watchdog(transport, chip)
+        })();
+        if let Err(e) = r {
+            return Err(FlashError::PostFinish(format!(
+                "{e}(HC17xx 设备的看门狗可能停留在解锁态;设备如未自动重启请手动复位)"
+            )));
+        }
         on_event(FlashEvent::WatchdogRearmed { family: chip.name() });
     }
     Ok(())
@@ -856,22 +896,27 @@ fn serve_chunk(
     }
     let chunk = &firmware.as_bytes()[req.offset as usize..req.offset as usize + n as usize];
 
-    // CRC covers the 28-byte request record followed by the chunk bytes
-    // (original: crc32(0, record) then crc32(prev, chunk)).
-    let mut crc = crc32(0, &req.to_bytes());
-    crc = crc32(crc, chunk);
-
-    transport.write_mem(req.dst, chunk)?;
+    // 应答记录按协议口径构造:state=2、cmd 1→2(§11 差异项,原版如此)。
+    // 旧实现 cmd 回显 1 —— 与请求谓词同形,host 下轮读到自己的应答会再
+    // 服务一遍(自回显冗余/双消费竞态窗口,审查发现 L6)。
+    // CRC 覆盖应答记录(crc 字段清零)‖ chunk:截断时 nbytes=n,若沿用
+    // 请求记录(nbytes=req.nbytes)算 CRC,设备端按收到的应答重算必不匹配
+    // (审查发现 M9)。
     let reply = MailboxData {
         state: 2,
         chunk_size: req.chunk_size,
-        cmd: req.cmd,
+        cmd: 2,
         offset: req.offset,
         dst: req.dst,
         nbytes: n,
-        crc,
+        crc: 0,
     };
-    transport.write_mem(MAILBOX_DATA, &reply.to_bytes())?;
+    let mut rec = reply.to_bytes();
+    let crc = crc32(crc32(0, &rec), chunk);
+    rec[24..28].copy_from_slice(&crc.to_le_bytes());
+
+    transport.write_mem(req.dst, chunk)?;
+    transport.write_mem(MAILBOX_DATA, &rec)?;
     on_event(FlashEvent::ChunkServed {
         offset: req.offset,
         bytes: n as usize,

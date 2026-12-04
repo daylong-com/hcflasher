@@ -136,6 +136,10 @@ pub struct JobRegistry {
     /// 卡在烧录等待态无法启动)。仅应用重启解除;与 forbid_connect
     /// (用户手动全局门)相互独立。
     capture_gate: Mutex<bool>,
+    /// UI 当前烧写偏好(分区跳过列表 + 自动复位开关):UI 侧每次变化推送,
+    /// 自动烧录优先使用 —— 修复"内存图显示将烧写、实际沿用上次手动快照"
+    /// 的不一致(审查发现)。None = 尚未同步,回退 last_flash。
+    ui_prefs: Mutex<Option<(Vec<String>, bool)>>,
 }
 
 /// Spawn the always-on device watcher (Windows; other platforms no-op).
@@ -272,11 +276,19 @@ pub fn spawn_watcher(app: AppHandle) {
                 .expect("selected_firmware lock")
                 .clone();
             let last = state.last_flash.lock().expect("last_flash lock").clone();
-            // 选项来源:last_flash 存在用其 skip_parts/auto_reset,否则默认
-            // (空, true)
-            let (skip_parts, auto_reset) = last
-                .as_ref()
-                .map(|l| (l.skip_parts.clone(), l.auto_reset))
+            // 选项来源:UI 实时偏好(set_flash_prefs 推送)优先 —— 保证
+            // "界面所见 = 实际烧写行为";未同步过时回退 last_flash,再回退
+            // 默认(空, true)
+            let prefs = state
+                .ui_prefs
+                .lock()
+                .expect("ui_prefs lock")
+                .clone();
+            let (skip_parts, auto_reset) = prefs
+                .or_else(|| {
+                    last.as_ref()
+                        .map(|l| (l.skip_parts.clone(), l.auto_reset))
+                })
                 .unwrap_or_else(|| (Vec::new(), true));
             // 固件来源:selected_firmware(固件选中即记录)优先,否则回退
             // last_flash.firmware_path;两者皆无 → 不触发(调试级去重提示)。
@@ -377,8 +389,11 @@ pub fn spawn_watcher(app: AppHandle) {
             {
                 continue;
             }
-            if active.contains(&symlink) {
-                // 会话互斥:烧写进行中不 open 不锁存
+            // 会话互斥:烧写进行中不 open 不锁存。active 必须取实时状态 ——
+            // 本 tick 的自动烧录已 spawn 并插入 active,tick 开头的克隆已
+            // 陈旧,用它会向烧写中的目标二次 CreateFile + 补写 0xA5(审查
+            // 发现:每次自动烧录首次必中)。
+            if state.active.lock().expect("active lock").contains(&symlink) {
                 continue;
             }
             let mut held = state.held.lock().expect("held lock");
@@ -480,6 +495,21 @@ pub fn set_watcher_cfg(
         delay_secs: delay_secs.clamp(1, 60),
         forbid_connect,
     };
+    Ok(())
+}
+
+/// UI 当前烧写偏好推送(分区跳过列表 + 自动复位):自动烧录的选项来源,
+/// 保证"界面所见 = 实际烧写行为"。UI 侧每次变化即调用;None(未同步)时
+/// watcher 回退 last_flash 快照。
+/// 契约:`{skipParts: string[], autoReset: boolean}`。
+#[tauri::command]
+pub fn set_flash_prefs(
+    state: State<'_, JobRegistry>,
+    skip_parts: Vec<String>,
+    auto_reset: bool,
+) -> Result<(), String> {
+    let mut prefs = state.ui_prefs.lock().map_err(|_| "ui_prefs poisoned")?;
+    *prefs = Some((skip_parts, auto_reset));
     Ok(())
 }
 
@@ -731,7 +761,12 @@ impl FlashEventPayload {
             ),
             FlashEvent::FotaWriteProgress { written, total } => {
                 let (written, total) = (*written, *total);
-                let percent = (written * 100).checked_div(total).unwrap_or(0).min(99);
+                // u64 中间量:>42.9MiB 镜像的 u32 乘法会回绕(release)/panic(debug)
+                let percent = if total == 0 {
+                    0u32
+                } else {
+                    ((u64::from(written) * 100) / u64::from(total)).min(99) as u32
+                };
                 Self::new(
                     device,
                     "fotawrite",
@@ -912,6 +947,8 @@ pub fn snapshot_ddr(app: AppHandle, state: State<'_, JobRegistry>, id: String) -
         let mut id_buf = [0u8; 4];
         if transport.read_mem(REG_CHIP_ID, &mut id_buf).is_err() {
             emit("读芯片 ID 失败".into(), LogLevel::Err);
+            // 早退必须释放会话互斥,否则该设备被永久排除(审查发现)
+            let _ = app2.state::<JobRegistry>().active.lock().unwrap().remove(&job_key);
             return;
         }
         let chip = u32::from_le_bytes(id_buf);
@@ -920,6 +957,7 @@ pub fn snapshot_ddr(app: AppHandle, state: State<'_, JobRegistry>, id: String) -
         let mut boot = [0u8; 0x400];
         if transport.read_mem(0xA000_0000, &mut boot).is_err() {
             emit("读 boot 参数块失败".into(), LogLevel::Err);
+            let _ = app2.state::<JobRegistry>().active.lock().unwrap().remove(&job_key);
             return;
         }
         let fw_size = u32::from_le_bytes(boot[0x1f0..0x1f4].try_into().unwrap()) as usize;
@@ -1125,15 +1163,34 @@ fn spawn_flash_job(
     let device_id = DeviceId {
         symlink: key.clone(),
     };
+    // 会话互斥(原子):handles 查重与 active 占用并入同一锁临界区,且
+    // 提前到固件读取之前 —— 修复 TOCTOU:autostart(watcher 线程)与手动
+    // 点击(IPC 线程)并发时,旧实现两次查重都在 push/insert 之前通过,
+    // 同一设备双开烧写线程(第二个 CreateFile 破坏厂商驱动 pipe 状态)。
     {
         let handles = state.handles.lock().map_err(|_| "job registry poisoned")?;
         if handles.iter().any(|(k, _)| *k == key) {
             return Err(format!("设备 {key} 正在烧写中"));
         }
+        let mut active = state.active.lock().map_err(|_| "active registry poisoned")?;
+        if !active.insert(key.clone()) {
+            return Err(format!("设备 {key} 正在烧写中"));
+        }
     }
+    // 以下同步阶段(fs::read/旁路配置)若失败,必须释放 active 占用
+    let release_active = |s: &State<'_, JobRegistry>| {
+        let _ = s.active.lock().map(|mut a| a.remove(&key));
+    };
     let path = PathBuf::from(firmware_path);
-    let data = std::fs::read(&path).map_err(|e| format!("读取固件失败: {e}"))?;
+    let data = match std::fs::read(&path) {
+        Ok(d) => d,
+        Err(e) => {
+            release_active(state);
+            return Err(format!("读取固件失败: {e}"));
+        }
+    };
     if data.len() < 0x40 {
+        release_active(state);
         return Err("固件文件太小(不足 0x40 字节头)".into());
     }
     // 旁路实验配置:<固件名>.hcflasher.json(可选)
@@ -1170,11 +1227,7 @@ fn spawn_flash_job(
     } else {
         u32::from_str_radix(boot_opts_str.trim_start_matches("0x"), 16).ok()
     };
-    state
-        .active
-        .lock()
-        .map_err(|_| "active registry poisoned")?
-        .insert(key.clone());
+    // (active 占用已在函数头原子完成)
     // Prefer a device captured by the watcher (the brief enumeration window
     // has likely closed by now); fall back to opening fresh inside the job.
     let held = state
@@ -1279,7 +1332,16 @@ fn spawn_flash_job(
                 auto_reset,
                 ..FlashOptions::default()
             };
-            let result = flash_fota(transport.as_mut(), &mut image, &options, &mut on_event);
+            // panic 保护:worker 内任何 panic(现实中 = 内部缺陷)若不接住,
+            // active 永久泄漏、无 failed 事件、UI 永久"烧写中"(审查发现)
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                flash_fota(transport.as_mut(), &mut image, &options, &mut on_event)
+            })) {
+                Ok(r) => r,
+                Err(_) => Err(hcflasher_core::fota::FlashError::Firmware(
+                    "任务线程 panic(内部缺陷,请附带日志上报)".into(),
+                )),
+            };
             match result {
                 Ok(()) => {
                     // 烧写成功。"禁止连接"已改为全局门 forbid_connect
@@ -1316,6 +1378,23 @@ fn spawn_flash_job(
                     break;
                 }
                 Err(e) => {
+                    // PostFinish(FINISH=0 之后的复位/看门狗收尾失败)绝不
+                    // 重试 —— 设备已回报烧写成功、会话已释放、看门狗可能
+                    // 半配,重跑全流程会再次 EXEC 打断 NOR 写入(fota.rs
+                    // UpdaterNoReturn 文档同诫)。
+                    if let hcflasher_core::fota::FlashError::PostFinish(msg) = &e {
+                        let _ = app.emit(
+                            "flash://event",
+                            FlashEventPayload::new(
+                                &job_key,
+                                "post-finish",
+                                format!("烧写已完成,但复位收尾失败: {msg}(不要重复烧写;设备如未重启请手动复位)"),
+                                None,
+                                LogLevel::Warn,
+                            ),
+                        );
+                        break;
+                    }
                     let retryable = matches!(e, hcflasher_core::fota::FlashError::Transport(_))
                         && attempt < MAX_ATTEMPTS;
                     if retryable {
@@ -1334,16 +1413,21 @@ fn spawn_flash_job(
                         std::thread::sleep(std::time::Duration::from_millis(500));
                         continue;
                     }
-                    let _ = app.emit(
-                        "flash://event",
-                        FlashEventPayload::new(
-                            &job_key,
-                            "failed",
-                            format!("烧写失败: {e}"),
-                            None,
-                            LogLevel::Err,
-                        ),
-                    );
+                    // DeviceResult(FINISH≠0)已由 finished-Err 事件报告,
+                    // 这里不再重复发 "failed" —— 否则前端把同一次失败同时
+                    // 计入成功与失败(统计虚增,审查发现)。
+                    if !matches!(e, hcflasher_core::fota::FlashError::DeviceResult(_, _)) {
+                        let _ = app.emit(
+                            "flash://event",
+                            FlashEventPayload::new(
+                                &job_key,
+                                "failed",
+                                format!("烧写失败: {e}"),
+                                None,
+                                LogLevel::Err,
+                            ),
+                        );
+                    }
                     break;
                 }
             }
@@ -1396,6 +1480,7 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         selected_firmware: Mutex::new(None),
         suppress_auto: Mutex::new(HashMap::new()),
         capture_gate: Mutex::new(false),
+        ui_prefs: Mutex::new(None),
     })
     .invoke_handler(tauri::generate_handler![
         list_devices,
@@ -1403,6 +1488,7 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         firmware_info,
         get_watcher_cfg,
         set_watcher_cfg,
+        set_flash_prefs,
         export_log,
         log_file_path,
         append_log_file,

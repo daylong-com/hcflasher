@@ -225,7 +225,8 @@ const STATUS_META: Record<DevStatus, { cls: string; text: string }> = {
 };
 
 /** NOR 内存图配色(按分区序号循环分配)。 */
-const PART_PALETTE = ["#8A6CF0", "#58C08A", "#FF6B35", "#E8A33D", "#5FA8D3", "#C9A0DC", "#7FC97F"];
+// 紫 #8A6CF0 对深色标签文字对比度 4.25:1 略低于 AA,移到末位(≥7 分区才用到)
+const PART_PALETTE = ["#FF6B35", "#58C08A", "#E8A33D", "#5FA8D3", "#C9A0DC", "#7FC97F", "#8A6CF0"];
 
 function pruneMap<T>(m: Map<string, T>, ids: Set<string>): Map<string, T> {
   let changed = false;
@@ -295,6 +296,9 @@ export function App() {
   const cfgRef = useRef<WatcherCfg>({ autoStart: false, delaySecs: 3, forbidConnect: false });
   // 独立日志窗口创建中标志(防双击重复创建同 label 窗口)
   const logWinOpeningRef = useRef<boolean>(false);
+  // 最近一次"解析成功"的固件选择(firmware_info 失败时回退用)
+  const fwPathRef = useRef<string | null>(null);
+  const fwNameRef = useRef<string>("");
 
   // 双尺寸切换:matchMedia 驱动 .bench.maxi / .bench.log-res 类 + JSX 结构分支
   useEffect(() => {
@@ -428,10 +432,14 @@ export function App() {
 
   const loadFirmware = useCallback(
     (path: string) => {
+      const prevPath = fwPathRef.current;
+      const prevName = fwNameRef.current;
       setFirmwarePath(path);
       setFirmwareName(path.split(/[\\/]/).pop() ?? path);
       void invoke<FirmwareInfo>("firmware_info", { path })
         .then((info) => {
+          fwPathRef.current = path;
+          fwNameRef.current = path.split(/[\\/]/).pop() ?? path;
           setFwInfo(info);
           appendLog({ time: now(), source: "firmware", level: "info", message: "Firmware Info:" });
           appendLog({ time: now(), source: "firmware", level: "info", message: `Version          : ${fmtVersion(info.version_raw)}` });
@@ -456,11 +464,15 @@ export function App() {
         })
         .catch(() => {
           setFwInfo(null);
+          // 回退到上一个有效选择:后端 selected_firmware 只在解析成功时
+          // 更新 —— 不回退会让 UI 显示新文件而 autostart 烧旧固件(审查发现 M8)
+          setFirmwarePath(prevPath);
+          setFirmwareName(prevName);
           appendLog({
             time: now(),
             source: "firmware",
             level: "err",
-            message: `固件信息读取失败: ${path}`,
+            message: `固件信息读取失败: ${path}${prevPath ? "(保持上一有效选择)" : "(已清除选择)"}`,
           });
         });
     },
@@ -588,10 +600,15 @@ export function App() {
           });
         }
         if (p.kind === "finished" || p.kind === "failed") {
-          // 统计为前端内存态:finished → 成功,failed → 失败
-          if (p.kind === "finished") {
+          // 统计为前端内存态。finished 有两种:code==0(Ok)= 成功;
+          // code!=0(Err,设备端报错)= 失败 —— 后端对设备报错不再重复发
+          // "failed",这里按 level 分流,同一次失败恰好计一次(审查发现 H2)
+          if (p.kind === "finished" && p.level === "Ok") {
             setStats((s) => ({ ...s, ok: s.ok + 1 }));
             setFinState((prev) => new Map(prev).set(p.device, "done"));
+          } else if (p.kind === "finished") {
+            setStats((s) => ({ ...s, fail: s.fail + 1 }));
+            setFinState((prev) => new Map(prev).set(p.device, "fail"));
           } else {
             setStats((s) => ({ ...s, fail: s.fail + 1 }));
             setFinState((prev) => new Map(prev).set(p.device, "fail"));
@@ -750,11 +767,19 @@ export function App() {
     return { status, overall, barPct, showBar, meta, sub, pctText };
   };
 
-  // skipParts:分区控制开启时,未勾选的分区跳过;关闭 = 按固件定义全部烧录
+  // skipParts:分区控制开启时,未勾选的分区跳过;关闭 = 按固件定义全部烧录。
+  // 未知分区名(partChecked 无记录)默认烧写 === false 判定,消除换固件后
+  // 一帧内内存图全斜纹的瞬态(审查发现 L3)
   const skipParts = useMemo(() => {
     if (!partCtrl || !fwInfo?.partitions) return [] as string[];
-    return fwInfo.partitions.filter((p) => !partChecked[p.name]).map((p) => p.name);
+    return fwInfo.partitions.filter((p) => partChecked[p.name] === false).map((p) => p.name);
   }, [partCtrl, partChecked, fwInfo]);
+
+  // UI 烧写偏好推送:自动烧录的选项以 UI 实时状态为准(审查发现 M7 ——
+  // 旧实现沿用上次手动烧录快照,内存图显示与实际行为相反)
+  useEffect(() => {
+    void invoke("set_flash_prefs", { skipParts, autoReset }).catch(() => undefined);
+  }, [skipParts, autoReset]);
 
   // NOR 内存图:段宽 ∝ 分区容量(真实字节数),颜色按序分配;跳过段由 skipParts/partChecked 决定
   const mapSegs = useMemo(() => {
@@ -942,6 +967,11 @@ export function App() {
         <b className="idle">✕</b>
         <span>{sel?.label} · 连接已禁止</span>
       </>
+    ) : selStatus === "gated" ? (
+      <>
+        <b className="idle">—</b>
+        <span>{sel?.label} · 本会话已停止捕获(重启应用恢复)</span>
+      </>
     ) : (
       <>
         <b className="idle">—</b>
@@ -1072,7 +1102,7 @@ export function App() {
                 setPartChecked((prev) => ({ ...prev, [p.name]: !prev[p.name] }));
               }}
             >
-              <span className={`cb${partChecked[p.name] ? " on" : ""}`} />
+              <span className={`cb${partChecked[p.name] !== false ? " on" : ""}`} />
               <span className="nm">{p.name}</span>
               <span className="sz">{fmtSize(p.size)}</span>
             </div>
@@ -1383,7 +1413,18 @@ export function App() {
                               style={{ width: `${showBar ? barPct : 0}%` }}
                             />
                           </div>
-                          <span className="pct2">{pct2}</span>
+                          <span
+                            className="pct2"
+                            style={
+                              status === "done"
+                                ? { color: "var(--green)" }
+                                : status === "fail"
+                                  ? { color: "var(--red)" }
+                                  : undefined
+                            }
+                          >
+                            {pct2}
+                          </span>
                           <span className="ws-ph">{sub}</span>
                         </div>
                       </div>
@@ -1553,7 +1594,7 @@ export function App() {
 
       {/* ── 日志抽屉(默认 = 绝对定位叠加;log-res = 常驻底栏,不可折叠) ── */}
       {(logOpen || logRes) && (
-        <div className={`logdrawer${logRes ? " res" : ""}`}>
+        <div className="logdrawer">
           <div className="hd">
             <span className="tt">运行日志</span>
             <select value={deviceFilter} onChange={(e) => setDeviceFilter(e.target.value)}>

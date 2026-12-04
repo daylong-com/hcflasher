@@ -167,19 +167,6 @@ impl FirmwareImage {
         })
     }
 
-    /// 下载前修正设备侧约定:`uncompressed_length`(+12)在原始文件里等于
-    /// 整个文件大小(含 0x40 头),而设备端 `hcfota_check` 以它为 payload
-    /// 长度从 0x40 处读取 —— 不修正会多读 0x40 字节导致设备 CRC 校验
-    /// 必然失败。修正后再按"清零 word0 → crc32(全文件) → 回写"的
-    /// 原版口径计算 CRC。
-    pub fn prepare_for_device(&mut self) -> u32 {
-        if self.data.len() >= 0x40 {
-            let payload_len = (self.data.len() - 0x40) as u32;
-            self.data[12..16].copy_from_slice(&payload_len.to_le_bytes());
-        }
-        self.fix_crc()
-    }
-
     /// Whether the image is a partitioned FOTA container.
     ///
     /// 两种口径都认:

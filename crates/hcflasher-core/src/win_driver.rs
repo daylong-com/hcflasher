@@ -376,6 +376,12 @@ impl DriverTransport {
             if wait == WAIT_EVENT(WAIT_TIMEOUT.0) {
                 unsafe {
                     let _ = CancelIoEx(self.handle, Some(&ov));
+                    // Win32 要求取消后必须等 I/O 终结(完成可能异步)再释放
+                    // OVERLAPPED/事件 —— 否则迟到完成写出栈 ov 或复用中的
+                    // 句柄值,产生难复现的偶发损坏(审查发现 L7)。忽略结果,
+                    // 只等终结。
+                    let mut drained = 0u32;
+                    let _ = GetOverlappedResult(self.handle, &ov, &mut drained, true);
                     let _ = CloseHandle(event);
                 }
                 return Err(TransportError::Usb(format!(
@@ -402,25 +408,38 @@ impl DriverTransport {
     /// 优先重开原 symlink(同一物理端口重枚举后实例路径不变),找不到
     /// 再尝试其它匹配设备(目标可能以另一组 VID/PID 重枚举)。
     fn reopen_once(&mut self) -> Result<(), TransportError> {
+        // 候选 = 原 symlink 优先(同端口重枚举后实例路径不变),其余为
+        // 可能的新身份。多设备在位时其余候选无法分辨哪个是"我们重枚举
+        // 后的身份" —— 盲绑第一个打得开的会把后续读写发给无关 dongle
+        // (审查发现 M10):仅当其余候选唯一才换绑,否则报错交由外层
+        // 恢复预算重试(下一轮设备可能已收敛为唯一)。
+        let mut others: Vec<String> = setupdi_scan()
+            .into_iter()
+            .filter(|s| *s != self.symlink)
+            .collect();
         let mut candidates = vec![self.symlink.clone()];
-        for s in setupdi_scan() {
-            if s != self.symlink {
-                candidates.push(s);
-            }
+        if others.len() == 1 {
+            candidates.push(others.remove(0));
+        } else if others.len() > 1 {
+            // 原 symlink 仍要试(可能只是暂时打不开);其余身份不并入
         }
+        let mut last_err: Option<TransportError> = None;
         for symlink in candidates {
-            // 首 Option = 原 symlink(同端口重枚举后实例路径不变,关旧
-            // 开新无害);其余 = 可能的新身份(另一组 VID/PID)。
-            if let Ok(new) = Self::open_handle(&symlink) {
-                unsafe {
-                    let _ = CloseHandle(self.handle);
+            match Self::open_handle(&symlink) {
+                Ok(new) => {
+                    unsafe {
+                        let _ = CloseHandle(self.handle);
+                    }
+                    self.handle = new;
+                    self.symlink = symlink;
+                    return Ok(());
                 }
-                self.handle = new;
-                self.symlink = symlink;
-                return Ok(());
+                Err(e) => {
+                    last_err = Some(e);
+                }
             }
         }
-        Err(TransportError::Usb("no matching device present".into()))
+        Err(last_err.unwrap_or(TransportError::Usb("no matching device present".into())))
     }
 
     fn write_raw(&mut self, data: &[u8]) -> Result<(), TransportError> {
