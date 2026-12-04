@@ -71,6 +71,13 @@
       var st = document.getElementById("st");
       var lines = []; // { t, lv, msg }
       var MAX = 500;
+      var autoScroll = true;
+
+      // 滚动感知:手动上滚关闭自动滚动,滚回底部重新开启(与主窗口一致)
+      lg.addEventListener("scroll", function () {
+        var nearBottom = lg.scrollHeight - lg.scrollTop - lg.clientHeight < 24;
+        autoScroll = nearBottom;
+      });
 
       function esc(s) {
         return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -87,7 +94,7 @@
       }
 
       function scrollBottom() {
-        lg.scrollTop = lg.scrollHeight;
+        if (autoScroll) lg.scrollTop = lg.scrollHeight;
       }
 
       function renderAll() {

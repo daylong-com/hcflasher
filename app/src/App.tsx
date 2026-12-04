@@ -670,6 +670,16 @@ export function App() {
     }
   }, [logs, autoScroll, logOpen]);
 
+  // 滚动感知:用户手动上滚 = 关闭自动滚动;滚回底部(24px 容差)= 重新开启。
+  // 程序滚动(自动滚动开启时的 scrollTo)总是落在底部,与本判定自洽 ——
+  // 无需区分事件来源;「自动滚动」按钮仍是手动总开关,两者共享同一状态。
+  const onLogScroll = useCallback(() => {
+    const el = logRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+    setAutoScroll((prev) => (prev === nearBottom ? prev : nearBottom));
+  }, []);
+
   // 烧录行为开关:乐观更新,失败回退 + 日志
   const applyCfg = useCallback(
     (patch: Partial<WatcherCfg>, label: string) => {
@@ -1643,7 +1653,7 @@ export function App() {
               </button>
             )}
           </div>
-          <div className="lg-scroll" ref={logRef}>
+          <div className="lg-scroll" ref={logRef} onScroll={onLogScroll}>
             {visibleLogs.length === 0 ? (
               <div className="ln">
                 <span className="t">—</span> 无匹配日志
