@@ -133,6 +133,10 @@ pub struct JobRegistry {
     /// 冷却期后的消失(用户 RESET/重新上电 = 新到达)照旧恢复资格。
     /// 手动烧录不受影响。
     suppress_auto: Mutex<HashMap<String, Instant>>,
+    /// 自动恢复标志:自动复位成功置 forbid_connect 时同置 true;8 秒后
+    /// 定时器据此自动恢复捕获。用户手动改任意烧录行为配置即清零(用户
+    /// 接管连接控制,定时器不再强关)。
+    auto_forbid: Mutex<bool>,
     /// UI 当前烧写偏好(分区跳过列表 + 自动复位开关):UI 侧每次变化推送,
     /// 自动烧录优先使用 —— 修复"内存图显示将烧写、实际沿用上次手动快照"
     /// 的不一致(审查发现)。None = 尚未同步,回退 last_flash。
@@ -563,6 +567,10 @@ pub fn set_watcher_cfg(
         forbid_connect,
         sound_on,
     };
+    // 用户手动改配置 = 接管连接控制:取消 8 秒自动恢复(不再强关)
+    if let Ok(mut a) = state.auto_forbid.lock() {
+        *a = false;
+    }
     // 持久化 watcher 节(重启恢复;UI 侧另经 save_app_config 固件路径)
     let mut file = load_app_config();
     file["watcher"] = serde_json::json!({
@@ -1483,8 +1491,10 @@ fn spawn_flash_job(
                     // 否则看门狗复位重启的设备会被 watcher 立即重锁存,卡
                     // 在烧录等待态无法引导新固件(真机 v0.3.0 复测确认)。
                     // 仅内存置位不持久化:对齐原版 ctor 清零,重启默认恢复
-                    // 捕获;用户取消勾选「禁止设备连接」= 原版 Enable
-                    // Connection,watcher 随即恢复捕获。
+                    // 捕获。8 秒后定时器自动恢复(用户 RESET = 重新烧写);
+                    // 用户在窗口内手动改过烧录行为配置则不自动恢复(用户
+                    // 接管)。取消勾选开关仍可立即手动恢复(原版 Enable
+                    // Connection)。
                     if auto_reset {
                         let registry = app.state::<JobRegistry>();
                         let already = match registry.watcher_cfg.lock() {
@@ -1495,16 +1505,56 @@ fn spawn_flash_job(
                             if let Ok(mut c) = registry.watcher_cfg.lock() {
                                 c.forbid_connect = true;
                             }
+                            if let Ok(mut a) = registry.auto_forbid.lock() {
+                                *a = true;
+                            }
                             let _ = app.emit(
                                 "flash://event",
                                 FlashEventPayload::new(
                                     &job_key,
                                     "gate",
-                                    String::from("烧写成功 · 已暂停捕获让设备引导新固件(自动开启禁止设备连接,取消勾选即可恢复捕获并重新烧写)"),
+                                    String::from("烧写成功 · 已暂停捕获让设备引导新固件,8 秒后自动恢复(取消勾选「禁止设备连接」可立即恢复)"),
                                     None,
                                     LogLevel::Ok,
                                 ),
                             );
+                            // 8 秒自动恢复:用户窗口内手动改过配置则不生效
+                            let app2 = app.clone();
+                            let job_key2 = job_key.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_secs(8));
+                                let reg = app2.state::<JobRegistry>();
+                                let auto = reg
+                                    .auto_forbid
+                                    .lock()
+                                    .map(|a| *a)
+                                    .unwrap_or(false);
+                                if !auto {
+                                    return;
+                                }
+                                let mut resumed = false;
+                                if let Ok(mut c) = reg.watcher_cfg.lock()
+                                    && c.forbid_connect
+                                {
+                                    c.forbid_connect = false;
+                                    resumed = true;
+                                }
+                                if let Ok(mut a) = reg.auto_forbid.lock() {
+                                    *a = false;
+                                }
+                                if resumed {
+                                    let _ = app2.emit(
+                                        "flash://event",
+                                        FlashEventPayload::new(
+                                            &job_key2,
+                                            "auto-resume",
+                                            String::from("8 秒到 · 已自动恢复捕获(手动 RESET 可再次烧写)"),
+                                            None,
+                                            LogLevel::Info,
+                                        ),
+                                    );
+                                }
+                            });
                         }
                     }
                     break;
@@ -1637,6 +1687,7 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         selected_firmware: Mutex::new(None),
         suppress_auto: Mutex::new(HashMap::new()),
         ui_prefs: Mutex::new(ui_prefs),
+        auto_forbid: Mutex::new(false),
     })
     .invoke_handler(tauri::generate_handler![
         list_devices,

@@ -650,10 +650,15 @@ export function App() {
         }
         if (p.kind === "gate") {
           // 原版 Enable Connection 语义:成功路径自动开启「禁止设备连接」
-          // (仅内存,重启即恢复),取消勾选该开关即恢复捕获并重新烧写。
+          // (仅内存,8 秒后后端定时器自动恢复),取消勾选该开关可立即恢复。
           // 后端已置位,这里只同步本地开关显示。
           setWatcherCfg((c) => (c.forbidConnect ? c : { ...c, forbidConnect: true }));
           cfgRef.current = { ...cfgRef.current, forbidConnect: true };
+        }
+        if (p.kind === "auto-resume") {
+          // 8 秒自动恢复:开关回关,watcher 恢复捕获(设备应已引导新固件)
+          setWatcherCfg((c) => (!c.forbidConnect ? c : { ...c, forbidConnect: false }));
+          cfgRef.current = { ...cfgRef.current, forbidConnect: false };
         }
         if (p.kind === "post-finish") {
           // 烧写本体已成功,复位收尾失败:计入记录(成功·收尾失败),不计失败
