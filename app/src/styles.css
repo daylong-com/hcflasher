@@ -782,11 +782,6 @@ button { font-family: inherit; }
 .exctl .ctl { padding: 7px 0; }
 .exctl div:nth-of-type(2) { border-top: none; }
 
-/* 会话捕获门置位后的设备状态(灰点,同 blocked 视觉) */
-.dev .st.gated { color: var(--ink-3); }
-.dev .st.gated i { background: var(--ink-3); }
-.wscard .ws-h .st.gated { color: var(--ink-3); }
-.wscard .ws-h .st.gated i { background: var(--ink-3); }
 
 /* ── 日志常驻底栏(.bench.log-res,高 ≥720):抽屉变布局内常驻,不可折叠 ── */
 .bench.log-res .foot { display: none; }

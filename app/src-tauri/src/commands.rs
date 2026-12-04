@@ -64,6 +64,8 @@ pub struct WatcherCfg {
     auto_start: bool,
     delay_secs: u32,
     forbid_connect: bool,
+    /// 烧写成功提示音(默认开)。
+    sound_on: bool,
 }
 
 impl Default for WatcherCfg {
@@ -72,6 +74,7 @@ impl Default for WatcherCfg {
             auto_start: true,
             delay_secs: 3,
             forbid_connect: false,
+            sound_on: true,
         }
     }
 }
@@ -130,12 +133,6 @@ pub struct JobRegistry {
     /// 冷却期后的消失(用户 RESET/重新上电 = 新到达)照旧恢复资格。
     /// 手动烧录不受影响。
     suppress_auto: Mutex<HashMap<String, Instant>>,
-    /// 会话捕获门(对齐原版 state+0x3360):自动复位(auto_reset)的烧写
-    /// 成功后置位 —— 本会话不再捕获/锁存任何到达设备,重启的设备得以
-    /// 正常引导新固件(真机 v0.3.0 复测:无此门时重启设备被立即重锁存,
-    /// 卡在烧录等待态无法启动)。仅应用重启解除;与 forbid_connect
-    /// (用户手动全局门)相互独立。
-    capture_gate: Mutex<bool>,
     /// UI 当前烧写偏好(分区跳过列表 + 自动复位开关):UI 侧每次变化推送,
     /// 自动烧录优先使用 —— 修复"内存图显示将烧写、实际沿用上次手动快照"
     /// 的不一致(审查发现)。None = 尚未同步,回退 last_flash。
@@ -379,16 +376,6 @@ pub fn spawn_watcher(app: AppHandle) {
         }
         'device: for d in scan {
             let symlink = d.symlink;
-            // 会话捕获门(对齐原版 state+0x3360):自动复位烧写成功后,
-            // 本会话不再捕获/锁存任何到达设备(零日志静默语义由置门时的
-            // 单条 gate 事件承担)—— 重启的设备正常引导新固件。
-            if *state
-                .capture_gate
-                .lock()
-                .expect("capture_gate lock")
-            {
-                continue;
-            }
             // 会话互斥:烧写进行中不 open 不锁存。active 必须取实时状态 ——
             // 本 tick 的自动烧录已 spawn 并插入 active,tick 开头的克隆已
             // 陈旧,用它会向烧写中的目标二次 CreateFile + 补写 0xA5(审查
@@ -474,6 +461,85 @@ pub fn get_watcher_cfg(state: State<'_, JobRegistry>) -> WatcherCfg {
     *state.watcher_cfg.lock().expect("watcher_cfg lock")
 }
 
+/// 读取应用配置(watcher 配置 / UI 烧写偏好 / 最近固件路径)。
+/// 契约:`{watcher?, prefs?, firmwarePath?}`(缺省节由前端给默认值)。
+#[tauri::command]
+pub fn get_app_config(state: State<'_, JobRegistry>) -> serde_json::Value {
+    // watcher 节以运行时注册表为准(注册时已从文件播种)
+    let mut cfg = load_app_config();
+    if let Ok(w) = state.watcher_cfg.lock() {
+        cfg["watcher"] = serde_json::json!({
+            "autoStart": w.auto_start,
+            "delaySecs": w.delay_secs,
+            "forbidConnect": w.forbid_connect,
+            "soundOn": w.sound_on,
+        });
+    }
+    cfg
+}
+
+/// 合并保存应用配置(顶层键级 merge:watcher / prefs / firmwarePath)。
+#[tauri::command]
+pub fn save_app_config(_state: State<'_, JobRegistry>, patch: serde_json::Value) {
+    // state 参数保留占位(命令签名统一);配置读写直接走文件
+    let mut cfg = load_app_config();
+    if let (Some(obj), Some(p)) = (cfg.as_object_mut(), patch.as_object()) {
+        for (k, v) in p {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    persist_app_config(&cfg);
+}
+
+/// 追加一条烧写记录到 `hcflasher-records.csv`(exe 旁,同配置目录策略;
+/// 带 UTF-8 BOM,Excel 直开)。字段含逗号/引号/换行时按 RFC 4180 转义。
+/// 契约:`{time, device, firmware, result, duration, note}`(duration 可空)。
+#[tauri::command]
+pub fn append_record_csv(
+    time: String,
+    device: String,
+    firmware: String,
+    result: String,
+    duration: Option<String>,
+    note: String,
+) -> Result<(), String> {
+    let esc = |f: &str| {
+        if f.contains(',') || f.contains('"') || f.contains('\n') {
+            format!("\"{}\"", f.replace('"', "\"\""))
+        } else {
+            f.to_string()
+        }
+    };
+    let dir = resolve_app_config_path()
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(std::env::temp_dir);
+    let path = dir.join("hcflasher-records.csv");
+    let mut out = String::new();
+    if !path.exists() {
+        out.push('\u{FEFF}');
+        out.push_str("时间,设备,固件,结果,耗时(秒),备注\r\n");
+    }
+    let dur = duration.unwrap_or_default();
+    out.push_str(&format!(
+        "{},{},{},{},{},{}\r\n",
+        esc(&time),
+        esc(&device),
+        esc(&firmware),
+        esc(&result),
+        esc(&dur),
+        esc(&note)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("写入烧写记录失败: {e}"))?;
+    use std::io::Write as _;
+    file.write_all(out.as_bytes())
+        .map_err(|e| format!("写入烧写记录失败: {e}"))
+}
+
 /// 设置 watcher 自动烧录/连接门配置;`delay_secs` 夹在 1..=60 秒。
 /// 契约:参数 `forbidConnect` = 全局连接门(禁止所有设备任何状态连接)。
 ///
@@ -485,6 +551,7 @@ pub fn set_watcher_cfg(
     auto_start: bool,
     delay_secs: u32,
     forbid_connect: bool,
+    sound_on: bool,
 ) -> Result<(), String> {
     let mut cfg = state
         .watcher_cfg
@@ -494,7 +561,17 @@ pub fn set_watcher_cfg(
         auto_start,
         delay_secs: delay_secs.clamp(1, 60),
         forbid_connect,
+        sound_on,
     };
+    // 持久化 watcher 节(重启恢复;UI 侧另经 save_app_config 固件路径)
+    let mut file = load_app_config();
+    file["watcher"] = serde_json::json!({
+        "autoStart": auto_start,
+        "delaySecs": cfg.delay_secs,
+        "forbidConnect": forbid_connect,
+        "soundOn": sound_on,
+    });
+    persist_app_config(&file);
     Ok(())
 }
 
@@ -507,9 +584,18 @@ pub fn set_flash_prefs(
     state: State<'_, JobRegistry>,
     skip_parts: Vec<String>,
     auto_reset: bool,
+    part_ctrl: bool,
 ) -> Result<(), String> {
     let mut prefs = state.ui_prefs.lock().map_err(|_| "ui_prefs poisoned")?;
-    *prefs = Some((skip_parts, auto_reset));
+    *prefs = Some((skip_parts.clone(), auto_reset));
+    // 持久化 prefs 节(重启恢复;partChecked 由 skipParts 派生)
+    let mut file = load_app_config();
+    file["prefs"] = serde_json::json!({
+        "skipParts": skip_parts,
+        "autoReset": auto_reset,
+        "partCtrl": part_ctrl,
+    });
+    persist_app_config(&file);
     Ok(())
 }
 
@@ -1048,6 +1134,49 @@ pub fn export_log(path: String, content: String) -> Result<String, String> {
     Ok(path)
 }
 
+/// 应用配置文件(exe 旁 `hcflasher.json`,不可写回退 appdata —— 与日志
+/// 同目录策略):watcher 配置 / UI 烧写偏好 / 最近固件路径,重启恢复。
+static APP_CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+fn resolve_app_config_path() -> PathBuf {
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    {
+        let p = dir.join("hcflasher.json");
+        if std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+            .is_ok()
+        {
+            return p;
+        }
+    }
+    let base = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join("hcflasher");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("hcflasher.json")
+}
+
+fn load_app_config() -> serde_json::Value {
+    let path = APP_CONFIG_PATH.get_or_init(resolve_app_config_path);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn persist_app_config(cfg: &serde_json::Value) {
+    let path = APP_CONFIG_PATH.get_or_init(resolve_app_config_path);
+    if let Ok(txt) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(path, txt);
+    }
+}
+
 /// Resolved path of the on-disk full log: `hcflasher.log` next to the exe
 /// (portable-friendly, easy to find); falls back to the app-data directory
 /// when the exe directory is not writable.
@@ -1347,28 +1476,31 @@ fn spawn_flash_job(
                     // 烧写成功。"禁止连接"已改为全局门 forbid_connect
                     // (见 WatcherCfg):不再针对单设备做成功后拉黑,
                     // 自动烧录防死循环由线程结束时的 suppress_auto 承担。
-                    // 自动复位启用时置会话捕获门(对齐原版 state+0x3360:
-                    // FINISH==0 且 +0x335c 开 → 本会话后续到达事件全部
-                    // 静默,不 open 不锁存)—— 否则看门狗复位重启的设备
-                    // 会被 watcher 立即重锁存,卡在烧录等待态无法引导
-                    // 新固件(真机 v0.3.0 复测确认)。仅应用重启解除。
+                    // 自动复位启用时直接置 forbid_connect(原版逆向确证:
+                    // 成功路径写 state+0x3360 = 1,与 "Disable Connection"
+                    // 复选框是同一标志 —— 0x419822 勾选分支置 1、0x419842
+                    // 取消分支(日志 "Enable Connection")清 0 恢复捕获)。
+                    // 否则看门狗复位重启的设备会被 watcher 立即重锁存,卡
+                    // 在烧录等待态无法引导新固件(真机 v0.3.0 复测确认)。
+                    // 仅内存置位不持久化:对齐原版 ctor 清零,重启默认恢复
+                    // 捕获;用户取消勾选「禁止设备连接」= 原版 Enable
+                    // Connection,watcher 随即恢复捕获。
                     if auto_reset {
                         let registry = app.state::<JobRegistry>();
-                        let announced = match registry.capture_gate.lock() {
-                            Ok(mut g) => {
-                                let first = !*g;
-                                *g = true;
-                                first
-                            }
-                            Err(_) => false,
+                        let already = match registry.watcher_cfg.lock() {
+                            Ok(c) => c.forbid_connect,
+                            Err(_) => true,
                         };
-                        if announced {
+                        if !already {
+                            if let Ok(mut c) = registry.watcher_cfg.lock() {
+                                c.forbid_connect = true;
+                            }
                             let _ = app.emit(
                                 "flash://event",
                                 FlashEventPayload::new(
                                     &job_key,
                                     "gate",
-                                    String::from("烧写成功 · 自动复位已启用:本会话停止自动捕获/锁存,设备将正常引导新固件(重启应用恢复捕获)"),
+                                    String::from("烧写成功 · 已暂停捕获让设备引导新固件(自动开启禁止设备连接,取消勾选即可恢复捕获并重新烧写)"),
                                     None,
                                     LogLevel::Ok,
                                 ),
@@ -1471,16 +1603,40 @@ pub fn reap_jobs(state: State<'_, JobRegistry>) -> usize {
 
 /// Register the Tauri commands and job registry.
 pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
+    // 启动时从配置文件播种(watcher 配置 + UI 烧写偏好)—— 重启恢复
+    let file_cfg = load_app_config();
+    let w = file_cfg.get("watcher").cloned().unwrap_or_default();
+    let watcher_cfg = WatcherCfg {
+        auto_start: w.get("autoStart").and_then(|x| x.as_bool()).unwrap_or(false),
+        delay_secs: w
+            .get("delaySecs")
+            .and_then(|x| x.as_u64())
+            .map(|n| n.clamp(1, 60) as u32)
+            .unwrap_or(3),
+        forbid_connect: w.get("forbidConnect").and_then(|x| x.as_bool()).unwrap_or(false),
+        sound_on: w.get("soundOn").and_then(|x| x.as_bool()).unwrap_or(true),
+    };
+    let p = file_cfg.get("prefs").cloned().unwrap_or_default();
+    let ui_prefs = p
+        .get("skipParts")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            (
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect::<Vec<String>>(),
+                p.get("autoReset").and_then(|x| x.as_bool()).unwrap_or(true),
+            )
+        });
     builder.manage(JobRegistry {
         handles: Mutex::new(Vec::new()),
         held: Mutex::new(HashMap::new()),
         active: Mutex::new(HashSet::new()),
-        watcher_cfg: Mutex::new(WatcherCfg::default()),
+        watcher_cfg: Mutex::new(watcher_cfg),
         last_flash: Mutex::new(None),
         selected_firmware: Mutex::new(None),
         suppress_auto: Mutex::new(HashMap::new()),
-        capture_gate: Mutex::new(false),
-        ui_prefs: Mutex::new(None),
+        ui_prefs: Mutex::new(ui_prefs),
     })
     .invoke_handler(tauri::generate_handler![
         list_devices,
@@ -1489,6 +1645,9 @@ pub fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wr
         get_watcher_cfg,
         set_watcher_cfg,
         set_flash_prefs,
+        get_app_config,
+        save_app_config,
+        append_record_csv,
         export_log,
         log_file_path,
         append_log_file,

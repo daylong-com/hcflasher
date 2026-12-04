@@ -3,8 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { WebviewWindow, getAllWebviewWindows } from "@tauri-apps/api/webviewWindow";
-import { open } from "@tauri-apps/plugin-dialog";
+import {
+  WebviewWindow,
+  getAllWebviewWindows,
+  getCurrentWebviewWindow,
+} from "@tauri-apps/api/webviewWindow";
+import { ask, open } from "@tauri-apps/plugin-dialog";
 
 /** A dongle row as returned by the `list_devices` command. */
 export interface DeviceRow {
@@ -61,6 +65,8 @@ interface WatcherCfg {
   autoStart: boolean;
   delaySecs: number;
   forbidConnect: boolean;
+  /** 烧写成功提示音(默认开)。 */
+  soundOn: boolean;
 }
 
 /** hcfota_header 的 version word → vMAJ.MIN.REV(与设备端 printf 口径一致)。 */
@@ -213,7 +219,7 @@ const CHIP_SVG = (
   </svg>
 );
 
-type DevStatus = "busy" | "ready" | "done" | "fail" | "blocked" | "gated";
+type DevStatus = "busy" | "ready" | "done" | "fail" | "blocked";
 
 const STATUS_META: Record<DevStatus, { cls: string; text: string }> = {
   busy: { cls: "busy", text: "烧写中" },
@@ -221,7 +227,6 @@ const STATUS_META: Record<DevStatus, { cls: string; text: string }> = {
   done: { cls: "done", text: "烧写成功" },
   fail: { cls: "fail", text: "失败" },
   blocked: { cls: "blocked", text: "连接已禁止" },
-  gated: { cls: "gated", text: "已停止捕获" },
 };
 
 /** NOR 内存图配色(按分区序号循环分配)。 */
@@ -268,14 +273,12 @@ export function App() {
     autoStart: false,
     delaySecs: 3,
     forbidConnect: false,
+    soundOn: true,
   });
   const [delayEdit, setDelayEdit] = useState<string | null>(null);
   const [autoReset, setAutoReset] = useState<boolean>(true);
   const [partCtrl, setPartCtrl] = useState<boolean>(false);
   const [partChecked, setPartChecked] = useState<Record<string, boolean>>({});
-  // 会话捕获门(后端 capture_gate):自动复位烧写成功后置位,本会话不再
-  // 捕获/锁存 —— 设备正常引导新固件;重启应用解除(对齐原版 0x3360)
-  const [captureGated, setCaptureGated] = useState<boolean>(false);
   const [logs, setLogs] = useState<LogLine[]>([]);
   const [deviceFilter, setDeviceFilter] = useState<string>("all");
   // 级别梯子:调试(全部)/信息+/成功/警告+/失败,默认"信息+"(调试默认不可见)
@@ -293,12 +296,21 @@ export function App() {
   const wsRowRef = useRef<HTMLDivElement>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const namesRef = useRef<Map<string, string>>(new Map());
-  const cfgRef = useRef<WatcherCfg>({ autoStart: false, delaySecs: 3, forbidConnect: false });
+  const cfgRef = useRef<WatcherCfg>({ autoStart: false, delaySecs: 3, forbidConnect: false, soundOn: true });
   // 独立日志窗口创建中标志(防双击重复创建同 label 窗口)
   const logWinOpeningRef = useRef<boolean>(false);
   // 最近一次"解析成功"的固件选择(firmware_info 失败时回退用)
   const fwPathRef = useRef<string | null>(null);
   const fwNameRef = useRef<string>("");
+  const fwVerRef = useRef<string>("");
+  // 烧写起始时间(per 设备,CSV 耗时列);device://held 与终态时清除
+  const startTimesRef = useRef<Map<string, number>>(new Map());
+  // 启动恢复流程:持久化的跳过分区列表(firmware_info 到位后合并进 partChecked)
+  const restoredSkipsRef = useRef<Set<string>>(new Set());
+  const [configRestored, setConfigRestored] = useState<boolean>(false);
+  // busy 的实时镜像(关窗保护 onCloseRequested 闭包用)
+  const busyRef = useRef<Set<string>>(busy);
+  busyRef.current = busy;
 
   // 双尺寸切换:matchMedia 驱动 .bench.maxi / .bench.log-res 类 + JSX 结构分支
   useEffect(() => {
@@ -332,6 +344,51 @@ export function App() {
   // 事件监听器闭包里判断"设备是否已有终态"用的最新 finState
   const finStateRef = useRef<Map<string, "done" | "fail">>(new Map());
   finStateRef.current = finState;
+
+  // 烧写成功提示音(Web Audio 双短音,无资源文件依赖)
+  const playDoneSound = useCallback(() => {
+    try {
+      const Ctx =
+        window.AudioContext ??
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!Ctx) return;
+      const ctx = new Ctx();
+      void ctx.resume().catch(() => undefined);
+      const t0 = ctx.currentTime;
+      [0, 0.18].forEach((dt) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.frequency.value = 880;
+        gain.gain.value = 0.12;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t0 + dt);
+        osc.stop(t0 + dt + 0.12);
+      });
+      window.setTimeout(() => void ctx.close().catch(() => undefined), 700);
+    } catch {
+      /* 音频不可用时静默 */
+    }
+  }, []);
+
+  // 烧写记录:一行 = 时间/设备/固件/结果/耗时/备注(exe 旁 CSV 追加)
+  const recordRow = useCallback(
+    (device: string, result: string, note: string) => {
+      const start = startTimesRef.current.get(device);
+      const duration = start ? ((Date.now() - start) / 1000).toFixed(1) : "";
+      startTimesRef.current.delete(device);
+      const firmware = `${fwNameRef.current}${fwVerRef.current ? ` ${fwVerRef.current}` : ""}`;
+      void invoke("append_record_csv", {
+        time: now(),
+        device: shortDeviceName(device, namesRef.current),
+        firmware,
+        result,
+        duration,
+        note,
+      }).catch(() => undefined);
+    },
+    [],
+  );
 
   const appendLog = useCallback((line: LogLine) => {
     const snap = snapWin.__LOG_SNAPSHOT;
@@ -397,6 +454,7 @@ export function App() {
           autoStart: !!c.autoStart,
           delaySecs: clampDelay(c.delaySecs),
           forbidConnect: !!c.forbidConnect,
+          soundOn: c.soundOn !== false,
         };
         cfgRef.current = cfg;
         setWatcherCfg(cfg);
@@ -440,7 +498,10 @@ export function App() {
         .then((info) => {
           fwPathRef.current = path;
           fwNameRef.current = path.split(/[\\/]/).pop() ?? path;
+          fwVerRef.current = fmtVersion(info.version_raw);
           setFwInfo(info);
+          // 最近固件路径持久化(重启自动载入)
+          void invoke("save_app_config", { patch: { firmwarePath: path } }).catch(() => undefined);
           appendLog({ time: now(), source: "firmware", level: "info", message: "Firmware Info:" });
           appendLog({ time: now(), source: "firmware", level: "info", message: `Version          : ${fmtVersion(info.version_raw)}` });
           appendLog({ time: now(), source: "firmware", level: "info", message: `Product          : ${info.product || "—"}` });
@@ -552,6 +613,7 @@ export function App() {
             n.delete(dev);
             return n;
           });
+          startTimesRef.current.delete(dev);
         }
         void refresh();
       }),
@@ -574,6 +636,9 @@ export function App() {
           setPhaseState((prev) =>
             new Map(prev).set(p.device, { phase, pct: p.percent }),
           );
+          if (!startTimesRef.current.has(p.device)) {
+            startTimesRef.current.set(p.device, Date.now());
+          }
           // 自动烧录等后端自行发起的任务:首次收到阶段事件即视为"烧写中",
           // 让管线/进度条对自动触发的烧录同样可见
           setBusy((prev) => {
@@ -584,8 +649,15 @@ export function App() {
           });
         }
         if (p.kind === "gate") {
-          // 会话捕获门置位:本会话不再自动捕获/锁存(设备正常引导新固件)
-          setCaptureGated(true);
+          // 原版 Enable Connection 语义:成功路径自动开启「禁止设备连接」
+          // (仅内存,重启即恢复),取消勾选该开关即恢复捕获并重新烧写。
+          // 后端已置位,这里只同步本地开关显示。
+          setWatcherCfg((c) => (c.forbidConnect ? c : { ...c, forbidConnect: true }));
+          cfgRef.current = { ...cfgRef.current, forbidConnect: true };
+        }
+        if (p.kind === "post-finish") {
+          // 烧写本体已成功,复位收尾失败:计入记录(成功·收尾失败),不计失败
+          recordRow(p.device, "成功(收尾失败)", p.message);
         }
         if (p.kind === "released") {
           // 会话已释放:设备进入"复位中"窗口期,等 device://held 后回到就绪
@@ -606,12 +678,16 @@ export function App() {
           if (p.kind === "finished" && p.level === "Ok") {
             setStats((s) => ({ ...s, ok: s.ok + 1 }));
             setFinState((prev) => new Map(prev).set(p.device, "done"));
+            if (cfgRef.current.soundOn) playDoneSound();
+            recordRow(p.device, "成功", p.message);
           } else if (p.kind === "finished") {
             setStats((s) => ({ ...s, fail: s.fail + 1 }));
             setFinState((prev) => new Map(prev).set(p.device, "fail"));
+            recordRow(p.device, "失败", p.message);
           } else {
             setStats((s) => ({ ...s, fail: s.fail + 1 }));
             setFinState((prev) => new Map(prev).set(p.device, "fail"));
+            recordRow(p.device, "失败", p.message);
           }
           setFinMsg((prev) => new Map(prev).set(p.device, p.message));
           setBusy((prev) => {
@@ -634,23 +710,68 @@ export function App() {
       clearInterval(reap);
       clearInterval(scan);
     };
-  }, [appendLog, emitLogSnapshot, refresh]);
+  }, [appendLog, emitLogSnapshot, refresh, recordRow, playDoneSound]);
 
   // 选中设备跟随列表:当前选中不在列表时回落到第一台
   useEffect(() => {
     setSelected((cur) => (cur && devices.some((d) => d.id === cur) ? cur : devices[0]?.id ?? null));
   }, [devices]);
 
-  // 换固件后分区勾选复位为全选
+  // 换固件后分区勾选复位为全选;启动恢复流程则合并持久化的跳过列表
   useEffect(() => {
     if (fwInfo?.partitions?.length) {
       const all: Record<string, boolean> = {};
       fwInfo.partitions.forEach((p) => {
         all[p.name] = true;
       });
+      restoredSkipsRef.current.forEach((n) => {
+        if (n in all) all[n] = false;
+      });
+      restoredSkipsRef.current.clear();
       setPartChecked(all);
     }
   }, [fwInfo]);
+
+  // 启动配置恢复:自动复位/分区控制/跳过列表/最近固件(set_flash_prefs
+  // 的推送在本恢复完成前不落盘,防止挂载初值覆盖配置文件 —— 恢复后门才开)
+  useEffect(() => {
+    invoke<{
+      prefs?: { skipParts?: string[]; autoReset?: boolean; partCtrl?: boolean };
+      firmwarePath?: string;
+    }>("get_app_config")
+      .then((cfg) => {
+        if (cfg.prefs?.autoReset !== undefined) setAutoReset(!!cfg.prefs.autoReset);
+        if (cfg.prefs?.partCtrl !== undefined) setPartCtrl(!!cfg.prefs.partCtrl);
+        const skips = cfg.prefs?.skipParts ?? [];
+        restoredSkipsRef.current = new Set(skips);
+        setPartChecked(Object.fromEntries(skips.map((n) => [n, false])));
+        if (cfg.firmwarePath) {
+          loadFirmware(cfg.firmwarePath);
+        }
+        setConfigRestored(true);
+      })
+      .catch(() => setConfigRestored(true));
+  }, [loadFirmware]);
+
+  // 烧写中关窗保护:preventDefault + 确认对话框;确认走 destroy(绕过本钩子)
+  useEffect(() => {
+    const un = getCurrentWebviewWindow().onCloseRequested(async (e) => {
+      if (busyRef.current.size === 0) return;
+      e.preventDefault();
+      try {
+        const ok = await ask(
+          "有烧写任务进行中,退出会中断 USB 会话。确定要退出吗?",
+          { title: "HCFlasher", kind: "warning" },
+        );
+        if (ok) await getCurrentWebviewWindow().destroy();
+      } catch {
+        /* 对话框不可用时保持阻止(窗口关不掉好于烧写被静默杀掉) */
+      }
+    });
+    return () => {
+      void un.then((fn) => fn());
+    };
+  }, []);
 
   // 空工位占位数:渲染后按 ws-row 实测高度回填(卡片高度 CSS 锁死 72px,
   // 行距 86 确定无字体漂移;refresh 1s 轮询触发重渲,自动收敛)
@@ -688,6 +809,7 @@ export function App() {
         autoStart: patch.autoStart ?? prev.autoStart,
         delaySecs: patch.delaySecs !== undefined ? clampDelay(patch.delaySecs) : prev.delaySecs,
         forbidConnect: patch.forbidConnect ?? prev.forbidConnect,
+        soundOn: patch.soundOn ?? prev.soundOn,
       };
       cfgRef.current = next;
       setWatcherCfg(next);
@@ -695,6 +817,7 @@ export function App() {
         autoStart: next.autoStart,
         delaySecs: next.delaySecs,
         forbidConnect: next.forbidConnect,
+        soundOn: next.soundOn,
       })
         .then(() => {
           appendLog({
@@ -733,7 +856,6 @@ export function App() {
     if (busy.has(id)) return "busy";
     const fin = finState.get(id);
     if (fin) return fin;
-    if (captureGated) return "gated";
     if (watcherCfg.forbidConnect) return "blocked";
     return "ready";
   };
@@ -759,9 +881,7 @@ export function App() {
       sub = `当前阶段:${ps ? phaseName(ps.phase) : "…"}${ps?.pct != null ? ` ${Math.floor(ps.pct)}%` : ""}`;
     } else if (status === "done") {
       sub = released.has(d.id)
-        ? captureGated
-          ? "已复位重启进新固件 · 本会话不再捕获"
-          : "会话已释放 · 目标复位中"
+        ? "已复位重启进新固件(禁止设备连接已自动开启)"
         : finMsg.get(d.id) || "烧写成功";
     } else if (status === "fail") {
       sub = finMsg.get(d.id) || "失败 · 可重试";
@@ -784,6 +904,13 @@ export function App() {
     if (!partCtrl || !fwInfo?.partitions) return [] as string[];
     return fwInfo.partitions.filter((p) => partChecked[p.name] === false).map((p) => p.name);
   }, [partCtrl, partChecked, fwInfo]);
+
+  // UI 烧写偏好推送(恢复完成后才生效):skipParts/autoReset/partCtrl
+  // (放在 skipParts 声明之后 —— 之前放在启动恢复块里会 TS2448 前向引用)
+  useEffect(() => {
+    if (!configRestored) return;
+    void invoke("set_flash_prefs", { skipParts, autoReset, partCtrl }).catch(() => undefined);
+  }, [configRestored, skipParts, autoReset, partCtrl]);
 
   // UI 烧写偏好推送:自动烧录的选项以 UI 实时状态为准(审查发现 M7 ——
   // 旧实现沿用上次手动烧录快照,内存图显示与实际行为相反)
@@ -812,6 +939,7 @@ export function App() {
       .filter((d) => devStatus(d.id) === "ready")
       .forEach((d) => {
         const key = d.id;
+        startTimesRef.current.set(key, Date.now());
         setBusy((prev) => new Set(prev).add(key));
         setPhaseState((prev) => new Map(prev).set(key, { phase: 0, pct: null }));
         appendLog({
@@ -977,11 +1105,6 @@ export function App() {
         <b className="idle">✕</b>
         <span>{sel?.label} · 连接已禁止</span>
       </>
-    ) : selStatus === "gated" ? (
-      <>
-        <b className="idle">—</b>
-        <span>{sel?.label} · 本会话已停止捕获(重启应用恢复)</span>
-      </>
     ) : (
       <>
         <b className="idle">—</b>
@@ -1059,6 +1182,22 @@ export function App() {
             applyCfg(
               { forbidConnect: !watcherCfg.forbidConnect },
               `禁止设备连接 → ${!watcherCfg.forbidConnect ? "开" : "关"}`,
+            )
+          }
+        />
+      </div>
+      <div className="ctl">
+        <div className="t">
+          <b>完成提示音</b>
+          <small>烧写成功时播放提示音(默认开)</small>
+        </div>
+        <button
+          className={`sw${watcherCfg.soundOn ? " on" : ""}`}
+          aria-pressed={watcherCfg.soundOn}
+          onClick={() =>
+            applyCfg(
+              { soundOn: !watcherCfg.soundOn },
+              `完成提示音 → ${!watcherCfg.soundOn ? "开" : "关"}`,
             )
           }
         />
@@ -1446,11 +1585,9 @@ export function App() {
                         <span className="nm">空工位 {devices.length + i + 1}</span>
                       </div>
                       <div className="ws-empty">
-                        {captureGated
-                          ? "本会话已停止自动捕获(烧写完成 · 重启应用恢复)"
-                          : watcherCfg.forbidConnect
-                            ? "自动捕获已暂停(禁止设备连接开启)"
-                            : "等待设备接入 · 自动捕获已启用"}
+                        {watcherCfg.forbidConnect
+                          ? "自动捕获已暂停(禁止设备连接开启 · 取消勾选恢复)"
+                          : "等待设备接入 · 自动捕获已启用"}
                       </div>
                     </div>
                   ))}

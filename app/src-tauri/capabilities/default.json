@@ -8,6 +8,7 @@
     "core:event:default",
     "dialog:default",
     "core:webview:allow-create-webview-window",
+    "core:window:allow-destroy",
     "core:window:allow-set-focus"
   ]
 }
